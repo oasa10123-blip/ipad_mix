@@ -13,6 +13,7 @@ final class MixerViewModel: ObservableObject {
     private var cancellables = Set<AnyCancellable>()
 
     init() {
+        CrashReporter.log("view model init begin")
         selectedChannelId = mixer.channels.first?.id
 
         // Whenever mixer state changes → push to audio engine
@@ -28,6 +29,7 @@ final class MixerViewModel: ObservableObject {
         audioEngine.objectWillChange
             .sink { [weak self] in self?.objectWillChange.send() }
             .store(in: &cancellables)
+        CrashReporter.log("view model init complete")
     }
 
     // ── Convenience accessors ──────────────────────────────────────────────

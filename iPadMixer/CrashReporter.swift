@@ -26,7 +26,6 @@ enum CrashReporter {
             in: .userDomainMask
         )[0]
         let url = documents.appendingPathComponent(fileName)
-        try? FileManager.default.removeItem(at: url)
         logPath = strdup(url.path)
 
         NSSetUncaughtExceptionHandler(uncaughtExceptionHandler)
@@ -35,7 +34,7 @@ enum CrashReporter {
             Darwin.signal(signal, crashSignalHandler)
         }
 
-        write("SESSION START\n")
+        write("SESSION START pid=\(getpid())\n")
     }
 
     static func log(_ message: String) {
