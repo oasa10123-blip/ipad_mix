@@ -1089,12 +1089,6 @@ private struct GateConsole: View {
                         updated.attackMilliseconds = $0
                         vm.setGate(updated)
                     }
-                    GateParameterRow(title: "HOLD", value: gate.holdMilliseconds,
-                                     range: 0...1000, unit: "ms") {
-                        var updated = gate
-                        updated.holdMilliseconds = $0
-                        vm.setGate(updated)
-                    }
                     GateParameterRow(title: "RELEASE", value: gate.releaseMilliseconds,
                                      range: 10...3000, unit: "ms") {
                         var updated = gate

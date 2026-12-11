@@ -204,17 +204,16 @@ final class AudioEngineController: ObservableObject {
                 band.bandwidth = 10
                 band.gain = 0
             }
-            let gate = try GateAudioUnit(format: inputFormat)
+            let gate = makeGate()
             let faderMixer = AVAudioMixerNode()
             engine.attach(inputGainMixer)
             engine.attach(eq)
-            let gateNode = AVAudioUnit(audioUnit: gate)
-            engine.attach(gateNode)
+            engine.attach(gate)
             engine.attach(faderMixer)
             engine.connect(input, to: inputGainMixer, format: inputFormat)
             engine.connect(inputGainMixer, to: eq, format: inputFormat)
-            engine.connect(eq, to: gateNode, format: inputFormat)
-            engine.connect(gateNode, to: faderMixer, format: inputFormat)
+            engine.connect(eq, to: gate, format: inputFormat)
+            engine.connect(gate, to: faderMixer, format: inputFormat)
             engine.connect(faderMixer, to: engine.mainMixerNode, format: inputFormat)
             inputGainMixers.append(inputGainMixer)
             channelEQs.append(eq)
@@ -263,8 +262,26 @@ final class AudioEngineController: ObservableObject {
 
     }
 
-    private func applyGate(_ gate: ChannelGate, to unit: GateAudioUnit) {
-        unit.update(settings: gate)
+    private func makeGate() -> AVAudioUnitEffect {
+        var description = AudioComponentDescription()
+        description.componentType = kAudioUnitType_Effect
+        description.componentSubType = kAudioUnitSubType_DynamicsProcessor
+        description.componentManufacturer = kAudioUnitManufacturer_Apple
+        return AVAudioUnitEffect(audioComponentDescription: description)
+    }
+
+    private func applyGate(_ gate: ChannelGate, to unit: AVAudioUnitEffect) {
+        unit.auAudioUnit.shouldBypassEffect = !gate.enabled
+        let parameters = unit.auAudioUnit.parameterTree
+        parameters?.parameter(withAddress: 0)?.value = Float(gate.thresholdDb)
+        parameters?.parameter(withAddress: 1)?.value = 0
+        parameters?.parameter(withAddress: 2)?.value = Float(
+            max(1, min(40, abs(gate.rangeDb) / 3))
+        )
+        parameters?.parameter(withAddress: 3)?.value = Float(gate.thresholdDb)
+        parameters?.parameter(withAddress: 4)?.value = Float(gate.attackMilliseconds / 1_000)
+        parameters?.parameter(withAddress: 5)?.value = Float(gate.releaseMilliseconds / 1_000)
+        parameters?.parameter(withAddress: 6)?.value = 0
     }
 
     private func updateChannelBank() {
@@ -404,140 +421,6 @@ final class AudioEngineController: ObservableObject {
 
     private func publishState() {
         connectionState = lifecycle.state
-    }
-
-    private final class GateAudioUnit: AUAudioUnit, @unchecked Sendable {
-        private let settingsLock: OSAllocatedUnfairLock<GateDSPSettings>
-        private var inputBusArray: AUAudioUnitBusArray!
-        private var outputBusArray: AUAudioUnitBusArray!
-
-        init(format: AVAudioFormat) throws {
-            settingsLock = OSAllocatedUnfairLock(
-                initialState: GateDSPSettings(sampleRate: Float(format.sampleRate))
-            )
-            var description = AudioComponentDescription()
-            description.componentType = kAudioUnitType_Effect
-            description.componentSubType = kAudioUnitSubType_DynamicsProcessor
-            description.componentManufacturer = kAudioUnitManufacturer_Apple
-            try super.init(
-                componentDescription: description,
-                options: AudioComponentInstantiationOptions()
-            )
-
-            let inputBus = try AUAudioUnitBus(format: format)
-            let outputBus = try AUAudioUnitBus(format: format)
-            inputBusArray = AUAudioUnitBusArray(
-                audioUnit: self,
-                busType: .input,
-                busses: [inputBus]
-            )
-            outputBusArray = AUAudioUnitBusArray(
-                audioUnit: self,
-                busType: .output,
-                busses: [outputBus]
-            )
-        }
-
-        override var inputBusses: AUAudioUnitBusArray { inputBusArray }
-        override var outputBusses: AUAudioUnitBusArray { outputBusArray }
-
-        override var internalRenderBlock: AUInternalRenderBlock {
-            { [weak self] actionFlags, timestamp, frameCount, busNumber,
-              outputData, pullInputBlock, _ in
-                guard let self else { return noErr }
-                let status = pullInputBlock(
-                    actionFlags,
-                    timestamp,
-                    frameCount,
-                    busNumber,
-                    outputData
-                )
-                guard status == noErr else { return status }
-                process(outputData, frameCount: frameCount)
-                return noErr
-            }
-        }
-
-        func update(settings: ChannelGate) {
-            settingsLock.withLock { state in
-                state.update(settings)
-            }
-        }
-
-        private func process(_ bufferList: UnsafeMutablePointer<AudioBufferList>,
-                             frameCount: AUAudioFrameCount) {
-            let buffers = UnsafeMutableAudioBufferListPointer(bufferList)
-            let channelCount = min(buffers.count, 2)
-            guard channelCount > 0,
-                  let firstData = buffers[0].mData else { return }
-            let firstChannel = firstData.assumingMemoryBound(to: Float.self)
-            let secondChannel = channelCount > 1
-                ? buffers[1].mData?.assumingMemoryBound(to: Float.self)
-                : nil
-
-            settingsLock.withLock { settings in
-                guard settings.enabled else { return }
-                for frame in 0..<Int(frameCount) {
-                    var level = abs(firstChannel[frame])
-                    if let secondChannel {
-                        level = max(level, abs(secondChannel[frame]))
-                    }
-                    let gain = settings.updateGain(level: level)
-                    firstChannel[frame] *= gain
-                    secondChannel?[frame] *= gain
-                }
-            }
-        }
-    }
-
-    private struct GateDSPSettings {
-        var enabled = false
-        var threshold = Float(-40)
-        var attackCoefficient = Float(0)
-        var releaseCoefficient = Float(0)
-        var holdFrames = 0
-        var rangeGain = Float(0)
-        var gain = Float(1)
-        var holdRemaining = 0
-        var sampleRate = Float(48_000)
-
-        init(sampleRate: Float = 48_000) {
-            self.sampleRate = sampleRate
-        }
-
-        mutating func update(_ gate: ChannelGate) {
-            enabled = gate.enabled
-            threshold = Float(gate.thresholdDb)
-            attackCoefficient = coefficient(milliseconds: gate.attackMilliseconds)
-            releaseCoefficient = coefficient(milliseconds: gate.releaseMilliseconds)
-            holdFrames = Int(gate.holdMilliseconds * Double(sampleRate) / 1_000)
-            rangeGain = pow(10, Float(gate.rangeDb) / 20)
-        }
-
-        mutating func updateGain(level: Float) -> Float {
-            let threshold = pow(10, threshold / 20)
-            let targetGain: Float
-            if level >= threshold {
-                targetGain = 1
-                holdRemaining = holdFrames
-            } else if holdRemaining > 0 {
-                holdRemaining -= 1
-                targetGain = 1
-            } else {
-                targetGain = rangeGain
-            }
-
-            let coefficient = targetGain > gain
-                ? attackCoefficient
-                : releaseCoefficient
-            gain += (targetGain - gain) * coefficient
-            return gain
-        }
-
-        private func coefficient(milliseconds: Double) -> Float {
-            let seconds = max(0.0001, milliseconds / 1_000)
-            return 1 - exp(-1 / (Float(seconds) * sampleRate))
-        }
     }
 
     static let supportedBufferFrames = [32, 64, 128, 256, 512, 1024]

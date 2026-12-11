@@ -16,7 +16,6 @@ public struct ChannelGate: Equatable, Sendable {
     public var enabled: Bool
     public var thresholdDb: Double
     public var attackMilliseconds: Double
-    public var holdMilliseconds: Double
     public var releaseMilliseconds: Double
     public var rangeDb: Double
 
@@ -24,14 +23,12 @@ public struct ChannelGate: Equatable, Sendable {
         enabled: Bool = false,
         thresholdDb: Double = -40,
         attackMilliseconds: Double = 5,
-        holdMilliseconds: Double = 50,
         releaseMilliseconds: Double = 250,
         rangeDb: Double = -60
     ) {
         self.enabled = enabled
         self.thresholdDb = thresholdDb
         self.attackMilliseconds = attackMilliseconds
-        self.holdMilliseconds = holdMilliseconds
         self.releaseMilliseconds = releaseMilliseconds
         self.rangeDb = rangeDb
     }
@@ -227,7 +224,6 @@ public final class MixerState: ObservableObject {
         var clamped = gate
         clamped.thresholdDb = min(0, max(-80, gate.thresholdDb))
         clamped.attackMilliseconds = min(100, max(0.1, gate.attackMilliseconds))
-        clamped.holdMilliseconds = min(1000, max(0, gate.holdMilliseconds))
         clamped.releaseMilliseconds = min(3000, max(10, gate.releaseMilliseconds))
         clamped.rangeDb = min(0, max(-80, gate.rangeDb))
         channels[idx].gate = clamped

@@ -315,13 +315,11 @@ struct MixerStateTests {
             enabled: true,
             thresholdDb: 20,
             attackMilliseconds: 0,
-            holdMilliseconds: 2000,
             releaseMilliseconds: 1,
             rangeDb: -100
         ))
         #expect(mixer.channels[0].gate.thresholdDb == 0)
         #expect(mixer.channels[0].gate.attackMilliseconds == 0.1)
-        #expect(mixer.channels[0].gate.holdMilliseconds == 1000)
         #expect(mixer.channels[0].gate.releaseMilliseconds == 10)
         #expect(mixer.channels[0].gate.rangeDb == -80)
     }
