@@ -143,9 +143,9 @@ final class AudioEngineController: ObservableObject {
                                           .allowBluetooth,
                                           .allowBluetoothA2DP])
         try session.setPreferredSampleRate(48_000)
-        // 256 frames is a safer target for older iPad hardware. iOS may use a
+        // 512 frames is a safer target for older iPad hardware. iOS may use a
         // larger buffer, and the processor has enough headroom for that.
-        try session.setPreferredIOBufferDuration(256.0 / 48_000.0)
+        try session.setPreferredIOBufferDuration(512.0 / 48_000.0)
         try session.setActive(true)
 
         let input       = engine.inputNode
@@ -170,11 +170,11 @@ final class AudioEngineController: ObservableObject {
             engine.connect(mixer, to: engine.mainMixerNode, format: inputFormat)
             channelEQs.append(eq)
             channelMixers.append(mixer)
+        }
 
-            mixer.installTap(onBus: 0, bufferSize: 256, format: inputFormat) {
-                [weak self] buffer, _ in
-                self?.updateMeter(lane: lane, buffer: buffer)
-            }
+        input.installTap(onBus: 0, bufferSize: 512, format: inputFormat) {
+            [weak self] buffer, _ in
+            self?.updateMeter(buffer: buffer)
         }
 
         engine.mainMixerNode.outputVolume = masterMuted ? 0 : Float(masterGain)
@@ -232,9 +232,8 @@ final class AudioEngineController: ObservableObject {
         return eq
     }
 
-    nonisolated private func updateMeter(lane: Int, buffer: AVAudioPCMBuffer) {
-        guard lane >= 0, lane < 6,
-              let channelData = buffer.floatChannelData else { return }
+    nonisolated private func updateMeter(buffer: AVAudioPCMBuffer) {
+        guard let channelData = buffer.floatChannelData else { return }
         var peak = Float(0)
         let channelCount = Int(buffer.format.channelCount)
         let frameCount = Int(buffer.frameLength)
@@ -248,13 +247,14 @@ final class AudioEngineController: ObservableObject {
         }
 
         Task { @MainActor [weak self] in
-            self?.updateMeter(lane: lane, peak: peak)
+            self?.updateMeter(peak: peak)
         }
     }
 
-    private func updateMeter(lane: Int, peak: Float) {
-        guard lane >= 0, lane < meterValues.count else { return }
-        meterValues[lane] = max(meterValues[lane], peak)
+    private func updateMeter(peak: Float) {
+        for lane in 0..<meterValues.count {
+            meterValues[lane] = max(meterValues[lane], peak)
+        }
     }
 
     // ── Metering timer (~24 Hz, non-realtime) ────────────────────────────
@@ -347,9 +347,7 @@ final class AudioEngineController: ObservableObject {
 
     // ── Tear down ─────────────────────────────────────────────────────────
     private func tearDown(deactivateSession: Bool) {
-        for mixer in channelMixers {
-            mixer.removeTap(onBus: 0)
-        }
+        inputNode?.removeTap(onBus: 0)
         engine.stop()
         for node in channelEQs + channelMixers {
             engine.detach(node)
