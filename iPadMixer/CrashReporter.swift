@@ -4,7 +4,7 @@ import Foundation
 enum CrashReporter {
     static let fileName = "iPadMixer-crash.log"
 
-    private static var logPath: UnsafeMutablePointer<CChar>?
+    nonisolated(unsafe) private static var logPath: UnsafeMutablePointer<CChar>?
     private static let signals: [Int32] = [
         SIGABRT, SIGBUS, SIGFPE, SIGILL, SIGSEGV, SIGTRAP
     ]

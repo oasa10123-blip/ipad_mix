@@ -202,7 +202,7 @@ final class AudioEngineController: ObservableObject {
             throw AudioEngineError.invalidFormat
         }
 
-        for lane in 0..<6 {
+        for _ in 0..<6 {
             let eq = makeChannelEQ()
             let mixer = AVAudioMixerNode()
             let player = AVAudioPlayerNode()
