@@ -278,12 +278,6 @@ final class AudioEngineController: ObservableObject {
         meterTimer = nil
     }
 
-    extension Notification.Name {
-        static let audioChannelCountChanged = Notification.Name(
-            "AudioChannelCountChanged"
-        )
-    }
-
     private func pollMeters() {
         heartbeatTicks += 1
         if heartbeatTicks % 120 == 0 {
@@ -392,6 +386,12 @@ private enum AudioEngineError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .noInput: "No audio input available"
+        }
+
+        extension Notification.Name {
+            static let audioChannelCountChanged = Notification.Name(
+                "AudioChannelCountChanged"
+            )
         }
     }
 }
