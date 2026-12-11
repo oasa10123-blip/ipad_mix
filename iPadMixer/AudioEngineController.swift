@@ -21,8 +21,7 @@ final class AudioEngineController: ObservableObject {
     private var lifecycle = AudioEngineLifecycle()
     private var engine = AVAudioEngine()
     private var inputNode: AVAudioInputNode?
-    private var sourceNode: AVAudioSourceNode?
-    private var processor: RealtimeAudioProcessor?
+    private var channelEQ: AVAudioUnitEQ?
     private var routeObserver: NSObjectProtocol?
     private var interruptionObserver: NSObjectProtocol?
     private var meterTimer: Timer?
@@ -179,62 +178,24 @@ final class AudioEngineController: ObservableObject {
         inputNode = input
         inputChannelCount = min(Int(inputFormat.channelCount), 32)
 
-        guard let processor = RealtimeAudioProcessor(
-            channelCount: inputChannelCount,
-            capacityFrames: 8192,
-            sampleRate: Float(inputFormat.sampleRate)
-        ) else {
-            throw AudioEngineError.processorUnavailable
+        let eq = AVAudioUnitEQ(numberOfBands: 4)
+        for (index, band) in eq.bands.enumerated() {
+            band.filterType = index == 0
+                ? .lowShelf
+                : index == 3 ? .highShelf : .parametric
+            band.frequency = [80, 250, 2500, 10000][index]
+            band.bandwidth = index == 0 || index == 3 ? 0.7 : 1
+            band.gain = 0
         }
-        self.processor = processor
-
-        guard let outputFormat = AVAudioFormat(
-            commonFormat: .pcmFormatFloat32,
-            sampleRate: inputFormat.sampleRate,
-            channels: 1,
-            interleaved: false
-        ) else {
-            throw AudioEngineError.invalidFormat
-        }
-
-        let scratch = AudioScratchBuffer(frameCapacity: 8192)
-        let source = AVAudioSourceNode(format: outputFormat) {
-            [processor, scratch] _, _, frameCount, outputData in
-            let buffers = UnsafeMutableAudioBufferListPointer(outputData)
-            guard buffers.count >= 1,
-                  let output = buffers[0].mData,
-                  scratch.canRender(frameCount) else {
-                return kAudio_ParamError
-            }
-            processor.render(
-                left: scratch.left,
-                right: scratch.right,
-                frames: Int(frameCount)
-            )
-            let mono = output.assumingMemoryBound(to: Float.self)
-            for frame in 0..<Int(frameCount) {
-                mono[frame] = (scratch.left[frame] + scratch.right[frame]) * 0.5
-            }
-            return noErr
-        }
-        sourceNode = source
-        engine.attach(source)
-        engine.connect(source, to: engine.mainMixerNode, format: outputFormat)
+        channelEQ = eq
+        engine.attach(eq)
+        engine.connect(input, to: eq, format: inputFormat)
+        engine.connect(eq, to: engine.mainMixerNode, format: inputFormat)
         engine.mainMixerNode.outputVolume = masterMuted ? 0 : Float(masterGain)
-
-        input.installTap(
-            onBus: 0,
-            bufferSize: AVAudioFrameCount(preferredBufferFrames),
-            format: inputFormat
-        ) { [processor] buffer, _ in
-            guard let channelData = buffer.floatChannelData else { return }
-            processor.appendInput(
-                channelData: channelData,
-                channelCount: Int(buffer.format.channelCount),
-                frameCount: Int(buffer.frameLength)
-            )
+        input.installTap(onBus: 0, bufferSize: 512, format: inputFormat) {
+            [weak self] buffer, _ in
+            self?.updateMeter(buffer)
         }
-
         applyChannels(latestChannels)
         CrashReporter.log("audio graph ready")
         engine.prepare()
@@ -244,49 +205,18 @@ final class AudioEngineController: ObservableObject {
     }
 
     private func applyChannels(_ channels: [MixerChannel]) {
-        guard let processor else { return }
-        let soloActive = channels.contains { $0.solo }
-
-        for lane in 0..<32 {
-            guard lane < channels.count else {
-                processor.setChannel(
-                    lane: lane,
-                    inputChannel: -1,
-                    gain: 1,
-                    pan: 0,
-                    muted: true,
-                    soloActive: false,
-                    soloed: false,
-                    enabled: false
-                )
-                continue
-            }
-
-            let channel = channels[lane]
-            let inputChannel: Int
-            if case .interfaceInput(let index) = channel.input,
-               index >= 0,
-               index < inputChannelCount {
-                inputChannel = index
-            } else {
-                inputChannel = -1
-            }
-
-            processor.setChannel(
-                lane: lane,
-                inputChannel: inputChannel,
-                gain: Float(AudioGain.linear(fromDecibels: channel.gainDb)),
-                pan: Float(channel.pan),
-                muted: channel.mute,
-                soloActive: soloActive,
-                soloed: channel.solo,
-                enabled: channel.output == .main
-            )
-
-            for (bandIndex, band) in channel.eq.bands.enumerated() {
-                processor.setEQBand(lane: lane, band: bandIndex, eq: band)
-            }
-            processor.setEQEnabled(lane: lane, enabled: channel.eq.enabled)
+        guard let channel = channels.first,
+              let eq = channelEQ else { return }
+        engine.mainMixerNode.outputVolume = channel.mute
+            ? 0
+            : Float(AudioGain.linear(fromDecibels: channel.gainDb))
+        engine.mainMixerNode.pan = Float(channel.pan)
+        for (index, band) in channel.eq.bands.enumerated() {
+            guard index < eq.bands.count else { continue }
+            eq.bands[index].frequency = band.freqHz
+            eq.bands[index].bandwidth = band.q
+            eq.bands[index].gain = band.gainDb
+            eq.bands[index].bypass = !channel.eq.enabled
         }
     }
 
@@ -312,10 +242,25 @@ final class AudioEngineController: ObservableObject {
                 "audio heartbeat state=\(connectionState) buffer=\(bufferFrames)"
             )
         }
-        guard let processor else { return }
         for lane in 0..<peakLevels.count {
-            let level = processor.getPeak(lane: lane)
-            peakLevels[lane] = peakLevels[lane] * 0.6 + level * 0.4
+            peakLevels[lane] *= 0.78
+        }
+    }
+
+    nonisolated private func updateMeter(_ buffer: AVAudioPCMBuffer) {
+        guard let channels = buffer.floatChannelData else { return }
+        let frameCount = Int(buffer.frameLength)
+        var peak = Float(0)
+        for channel in 0..<Int(buffer.format.channelCount) {
+            for frame in 0..<frameCount {
+                peak = max(peak, abs(channels[channel][frame]))
+            }
+        }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            for lane in 0..<self.peakLevels.count {
+                self.peakLevels[lane] = max(self.peakLevels[lane], peak)
+            }
         }
     }
 
@@ -384,12 +329,11 @@ final class AudioEngineController: ObservableObject {
     private func tearDown(deactivateSession: Bool) {
         inputNode?.removeTap(onBus: 0)
         engine.stop()
-        if let sourceNode {
-            engine.detach(sourceNode)
+        if let channelEQ {
+            engine.detach(channelEQ)
         }
-        sourceNode = nil
+        channelEQ = nil
         inputNode = nil
-        processor = nil
         engine = AVAudioEngine()
         sampleRate = 0
         bufferFrames = 0
@@ -408,34 +352,11 @@ final class AudioEngineController: ObservableObject {
 }
 
 private enum AudioEngineError: LocalizedError {
-    case noInput, invalidFormat, processorUnavailable
+    case noInput
 
     var errorDescription: String? {
         switch self {
         case .noInput: "No audio input available"
-        case .invalidFormat: "Could not create output format"
-        case .processorUnavailable: "Could not allocate audio processor"
         }
-    }
-}
-
-private final class AudioScratchBuffer: @unchecked Sendable {
-    let left: UnsafeMutablePointer<Float>
-    let right: UnsafeMutablePointer<Float>
-    private let frameCapacity: UInt32
-
-    init(frameCapacity: UInt32) {
-        self.frameCapacity = frameCapacity
-        left = .allocate(capacity: Int(frameCapacity))
-        right = .allocate(capacity: Int(frameCapacity))
-    }
-
-    deinit {
-        left.deallocate()
-        right.deallocate()
-    }
-
-    func canRender(_ frameCount: UInt32) -> Bool {
-        frameCount <= frameCapacity
     }
 }
