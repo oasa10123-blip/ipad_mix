@@ -1,0 +1,103 @@
+name: Build unsigned iPad IPA
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+
+      - name: Generate Xcode project
+        run: xcodegen generate --spec project.yml
+
+      - name: Resolve and validate scheme, target, and package
+        id: project
+        run: |
+          ruby <<'RUBY'
+          require "json"
+          require "yaml"
+
+          spec = YAML.load_file("project.yml")
+          targets = spec.fetch("targets")
+          app_targets = targets.select do |_name, config|
+            config["type"] == "application" && config["platform"] == "iOS"
+          end
+          abort "Expected exactly one iOS application target in project.yml" unless app_targets.size == 1
+
+          target_name, target_config = app_targets.first
+          package_name = "MixerCore"
+          package_config = spec.fetch("packages", {})[package_name]
+          abort "project.yml must declare the local #{package_name} package" unless package_config && package_config["path"]
+          package_path = File.expand_path(package_config["path"], Dir.pwd)
+          abort "#{package_name} package path must point to the repository root" unless package_path == Dir.pwd
+          abort "#{package_name} package manifest is missing" unless File.file?(File.join(package_path, "Package.swift"))
+
+          package_dependency = Array(target_config["dependencies"]).any? do |dependency|
+            dependency.is_a?(Hash) && dependency["package"] == package_name
+          end
+          abort "#{target_name} target must depend on the local #{package_name} package" unless package_dependency
+
+          project = JSON.parse(`xcodebuild -list -json -project iPadMixer.xcodeproj`)
+          abort "xcodebuild -list failed" unless $?.success?
+          project_info = project.fetch("project")
+          scheme_name = target_name
+          abort "Generated project is missing target #{target_name}" unless project_info.fetch("targets").include?(target_name)
+          abort "Generated project is missing scheme #{scheme_name}" unless project_info.fetch("schemes").include?(scheme_name)
+
+          File.open(ENV.fetch("GITHUB_OUTPUT"), "a") do |output|
+            output.puts "scheme=#{scheme_name}"
+            output.puts "target=#{target_name}"
+          end
+          puts "Using scheme #{scheme_name} and target #{target_name}; local package #{package_name} resolves to #{package_path}"
+          RUBY
+
+      - name: Build unsigned iPad app
+        run: |
+          xcodebuild \
+            -project iPadMixer.xcodeproj \
+            -scheme "${{ steps.project.outputs.scheme }}" \
+            -destination "generic/platform=iOS" \
+            -configuration Release \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
+      - name: Package unsigned IPA
+        run: |
+          APP_DIR="$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos"
+          APP_PATH="$(find "$APP_DIR" -maxdepth 1 -type d -name '*.app' -print -quit)"
+          if [ -z "$APP_PATH" ] || [ ! -d "$APP_PATH" ]; then
+            echo "No built .app found in $APP_DIR" >&2
+            exit 1
+          fi
+
+          PACKAGE_DIR="$RUNNER_TEMP/ipa-package"
+          mkdir -p "$PACKAGE_DIR/Payload"
+          cp -R "$APP_PATH" "$PACKAGE_DIR/Payload/"
+          (
+            cd "$PACKAGE_DIR"
+            /usr/bin/zip -qry "$GITHUB_WORKSPACE/iPadMixer-unsigned.ipa" Payload
+          )
+
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: iPadMixer-unsigned-ipa
+          path: iPadMixer-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 14

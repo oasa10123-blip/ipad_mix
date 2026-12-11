@@ -1,0 +1,29 @@
+name: iPadMixer
+options:
+  deploymentTarget:
+    iOS: "18.0"
+  bundleIdPrefix: com.example
+packages:
+  MixerCore:
+    path: .
+targets:
+  iPadMixer:
+    type: application
+    platform: iOS
+    deploymentTarget: "18.0"
+    sources:
+      - iPadMixer
+    dependencies:
+      - package: MixerCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.iPadMixer
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_NSMicrophoneUsageDescription: "Audio input is used for live audio passthrough through your iPad or connected audio interface."
+        INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents: YES
+        INFOPLIST_KEY_UIRequiresFullScreen: NO
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad:
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        TARGETED_DEVICE_FAMILY: "2"
+        SWIFT_VERSION: "6.0"

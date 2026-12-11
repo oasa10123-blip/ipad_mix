@@ -1,0 +1,188 @@
+import Foundation
+import Combine
+
+// MARK: - EQ state stored per channel
+public struct ChannelEQ: Equatable, Sendable {
+    public var bands: [EQBand]   // always 4 elements
+    public var enabled: Bool
+
+    public init(bands: [EQBand] = EQBand.defaults, enabled: Bool = true) {
+        self.bands   = bands
+        self.enabled = enabled
+    }
+}
+
+// MARK: - Channel model
+public struct MixerChannel: Identifiable, Equatable, Sendable {
+    public let id: UUID
+    public var name: String
+    public var input: AudioEndpoint
+    public var output: AudioEndpoint
+    public var gainDb: Double
+    public var pan: Double
+    public var mute: Bool
+    public var solo: Bool
+    public var eq: ChannelEQ
+
+    public init(
+        id: UUID = UUID(),
+        name: String,
+        input: AudioEndpoint = .none,
+        output: AudioEndpoint = .main,
+        gainDb: Double = 0,
+        pan: Double = 0,
+        mute: Bool = false,
+        solo: Bool = false,
+        eq: ChannelEQ = ChannelEQ()
+    ) {
+        self.id     = id
+        self.name   = name
+        self.input  = input
+        self.output = output
+        self.gainDb = gainDb
+        self.pan    = pan
+        self.mute   = mute
+        self.solo   = solo
+        self.eq     = eq
+    }
+}
+
+// MARK: - Audio routing endpoints
+public enum AudioEndpoint: Equatable, Sendable {
+    case none
+    case main
+    case bus(Int)
+    case interfaceInput(Int)
+    case interfaceOutput(Int)
+    case websocket(String)
+}
+
+// MARK: - Engine lifecycle
+public enum AudioEngineConnectionState: Equatable, Sendable {
+    case stopped
+    case starting
+    case running
+    case interrupted
+    case failed(String)
+}
+
+public struct AudioEngineLifecycle: Equatable, Sendable {
+    public private(set) var state: AudioEngineConnectionState = .stopped
+    public private(set) var startRequested = false
+
+    public init() {}
+
+    public mutating func requestStart() { startRequested = true; state = .starting }
+    public mutating func didStart()     { startRequested = true; state = .running  }
+
+    public mutating func didFail(_ message: String) {
+        startRequested = false; state = .failed(message)
+    }
+    public mutating func stop() { startRequested = false; state = .stopped }
+
+    public mutating func interruptionBegan() {
+        if startRequested { state = .interrupted }
+    }
+    public mutating func interruptionEnded(shouldResume: Bool) {
+        guard startRequested && shouldResume else { stop(); return }
+        state = .starting
+    }
+}
+
+// MARK: - Gain conversion
+public enum AudioGain {
+    public static func linear(fromDecibels decibels: Double) -> Double {
+        pow(10, decibels / 20)
+    }
+}
+
+// MARK: - Control change
+public enum ControlSource: String, Equatable, Sendable {
+    case touch, midi, websocket, lan
+}
+
+public struct ControlChange: Equatable, Sendable {
+    public let source: ControlSource
+    public let channelId: UUID
+    public let parameter: MixerParameter
+    public let value: Double
+
+    public init(source: ControlSource, channelId: UUID,
+                parameter: MixerParameter, value: Double) {
+        self.source    = source
+        self.channelId = channelId
+        self.parameter = parameter
+        self.value     = value
+    }
+}
+
+public enum MixerParameter: Equatable, Sendable {
+    case gainDb
+    case pan
+    case mute
+    case solo
+    case send(bus: Int)
+}
+
+// MARK: - Mixer state
+@MainActor
+public final class MixerState: ObservableObject {
+    @Published public private(set) var channels: [MixerChannel]
+
+    public init(channelCount: Int = 16) {
+        channels = (0..<channelCount).map { i in
+            MixerChannel(
+                name: "CH \(i + 1)",
+                input: .interfaceInput(i),
+                output: .main
+            )
+        }
+    }
+
+    // MARK: Generic parameter apply
+    public func apply(_ control: ControlChange) {
+        guard let idx = channels.firstIndex(where: { $0.id == control.channelId })
+        else { return }
+
+        switch control.parameter {
+        case .gainDb: channels[idx].gainDb = min(12, max(-60, control.value))
+        case .pan:    channels[idx].pan    = min(1,  max(-1,  control.value))
+        case .mute:   channels[idx].mute   = control.value >= 0.5
+        case .solo:   channels[idx].solo   = control.value >= 0.5
+        case .send(let bus): channels[idx].output = .bus(bus)
+        }
+    }
+
+    // MARK: Convenience setters
+    public func setMute(channelId: UUID, muted: Bool) {
+        apply(ControlChange(source: .touch, channelId: channelId,
+                            parameter: .mute, value: muted ? 1 : 0))
+    }
+
+    public func setSolo(channelId: UUID, soloed: Bool) {
+        apply(ControlChange(source: .touch, channelId: channelId,
+                            parameter: .solo, value: soloed ? 1 : 0))
+    }
+
+    public func setInput(channelId: UUID, input: AudioEndpoint) {
+        guard let idx = channels.firstIndex(where: { $0.id == channelId })
+        else { return }
+        channels[idx].input = input
+    }
+
+    public func setEQBand(channelId: UUID, band: Int, eq: EQBand) {
+        guard let idx = channels.firstIndex(where: { $0.id == channelId }),
+              band >= 0 && band < 4
+        else { return }
+        channels[idx].eq.bands[band] = eq
+    }
+
+    public func setEQEnabled(channelId: UUID, enabled: Bool) {
+        guard let idx = channels.firstIndex(where: { $0.id == channelId })
+        else { return }
+        channels[idx].eq.enabled = enabled
+    }
+
+    // MARK: Derived
+    public var anySoloed: Bool { channels.contains { $0.solo } }
+}
