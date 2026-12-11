@@ -151,8 +151,7 @@ final class AudioEngineController: ObservableObject {
 
     private func requestMicPermission() async -> Bool {
         await withCheckedContinuation { cont in
-            AVAudioSession.sharedInstance()
-                .requestRecordPermission { cont.resume(returning: $0) }
+            AVAudioApplication.requestRecordPermission { cont.resume(returning: $0) }
         }
     }
 
@@ -163,7 +162,7 @@ final class AudioEngineController: ObservableObject {
         try session.setCategory(.playAndRecord,
                                 mode: .default,
                                 options: [.defaultToSpeaker,
-                                          .allowBluetooth,
+                                          .allowBluetoothHFP,
                                           .allowBluetoothA2DP])
         try session.setPreferredSampleRate(48_000)
         try session.setPreferredIOBufferDuration(
@@ -439,12 +438,12 @@ final class AudioEngineController: ObservableObject {
 
 private final class InputBufferPool: @unchecked Sendable {
     private let lock = OSAllocatedUnfairLock(initialState: ())
-    private let buffers: [AVAudioPCMBuffer]
+    private let buffers: [InputBufferSlot]
     private var availableIndices: [Int]
 
     init(format: AVAudioFormat, frameCapacity: AVAudioFrameCount) {
         let poolSize = 4
-        var buffers: [AVAudioPCMBuffer] = []
+        var buffers: [InputBufferSlot] = []
         buffers.reserveCapacity(poolSize)
         for _ in 0..<poolSize {
             guard let buffer = AVAudioPCMBuffer(
@@ -454,24 +453,32 @@ private final class InputBufferPool: @unchecked Sendable {
                 continue
             }
             buffer.frameLength = 0
-            buffers.append(buffer)
+            buffers.append(InputBufferSlot(buffer: buffer))
         }
         self.buffers = buffers
         availableIndices = Array(buffers.indices)
     }
 
-    func acquire() -> AVAudioPCMBuffer? {
+    func acquire() -> InputBufferSlot? {
         lock.withLock {
             guard !availableIndices.isEmpty else { return nil }
             return buffers[availableIndices.removeLast()]
         }
     }
 
-    func release(_ buffer: AVAudioPCMBuffer) {
-        guard let index = buffers.firstIndex(where: { $0 === buffer }) else { return }
+    func release(_ slot: InputBufferSlot) {
+        guard let index = buffers.firstIndex(where: { $0 === slot }) else { return }
         lock.withLock {
             guard !availableIndices.contains(index) else { return }
             availableIndices.append(index)
+        }
+
+        private final class InputBufferSlot: @unchecked Sendable {
+            let buffer: AVAudioPCMBuffer
+
+            init(buffer: AVAudioPCMBuffer) {
+                self.buffer = buffer
+            }
         }
     }
 }
@@ -523,13 +530,14 @@ private final class InputRouter: @unchecked Sendable {
             guard let sourceChannel = selections[lane],
                   sourceChannel >= 0,
                   sourceChannel < sourceChannelCount,
-                  let outputBuffer = pools[lane].acquire() else {
+                  let outputSlot = pools[lane].acquire() else {
                 continue
             }
 
+            let outputBuffer = outputSlot.buffer
             guard let outputData = outputBuffer.floatChannelData?[0],
                   outputBuffer.frameCapacity >= buffer.frameLength else {
-                pools[lane].release(outputBuffer)
+                pools[lane].release(outputSlot)
                 continue
             }
 
@@ -544,7 +552,7 @@ private final class InputRouter: @unchecked Sendable {
             peaks[lane] = peak
 
             players[lane].scheduleBuffer(outputBuffer) { [weak pool = pools[lane]] in
-                pool?.release(outputBuffer)
+                pool?.release(outputSlot)
             }
         }
 
