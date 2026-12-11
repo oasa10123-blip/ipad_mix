@@ -206,6 +206,7 @@ final class AudioEngineController: ObservableObject {
             }
             let gate = makeGate()
             let faderMixer = AVAudioMixerNode()
+            faderMixer.isMeteringEnabled = true
             engine.attach(inputGainMixer)
             engine.attach(eq)
             engine.attach(gate)
@@ -330,6 +331,17 @@ final class AudioEngineController: ObservableObject {
 
         for lane in peakLevels.indices {
             peakLevels[lane] *= 0.78
+        }
+        for lane in 0..<min(channelMixers.count, peakLevels.count) {
+            let mixer = channelMixers[lane]
+            let channels = max(1, mixer.outputFormat(forBus: 0).channelCount)
+            var peak = Float(0)
+            for channel in 0..<channels {
+                let power = mixer.averagePower(forChannel: channel)
+                let linear = pow(10, power / 20)
+                peak = max(peak, min(1, linear))
+            }
+            peakLevels[lane] = max(peakLevels[lane], peak)
         }
     }
 
