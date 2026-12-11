@@ -389,7 +389,6 @@ final class AudioEngineController: ObservableObject {
         sampleRate = 0
         bufferFrames = 0
         ioLatencyMilliseconds = 0
-        meterValues = Array(repeating: 0, count: 6)
         if deactivateSession {
             try? AVAudioSession.sharedInstance()
                 .setActive(false, options: .notifyOthersOnDeactivation)
