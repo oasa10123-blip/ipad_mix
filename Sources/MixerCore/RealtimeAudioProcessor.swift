@@ -9,16 +9,16 @@ public struct EQBand: Equatable, Sendable {
     public init(gainDb: Float = 0, freqHz: Float, q: Float = 1.0) {
         self.gainDb = gainDb
         self.freqHz = freqHz
-        self.q      = q
+        self.q      = max(0.1, min(10, q))
     }
 }
 
 // MARK: - Default 4-band layout matching Midas M-series
 public extension EQBand {
-    static let defaultLowShelf  = EQBand(gainDb: 0, freqHz: 80,    q: 0.7)
-    static let defaultLowMid    = EQBand(gainDb: 0, freqHz: 250,   q: 1.0)
-    static let defaultHighMid   = EQBand(gainDb: 0, freqHz: 2500,  q: 1.0)
-    static let defaultHighShelf = EQBand(gainDb: 0, freqHz: 10000, q: 0.7)
+    static let defaultLowShelf  = EQBand(gainDb: 0, freqHz: 80,    q: 0.1)
+    static let defaultLowMid    = EQBand(gainDb: 0, freqHz: 250,   q: 0.1)
+    static let defaultHighMid   = EQBand(gainDb: 0, freqHz: 2500,  q: 0.1)
+    static let defaultHighShelf = EQBand(gainDb: 0, freqHz: 10000, q: 0.1)
 
     static let defaults: [EQBand] = [
         .defaultLowShelf, .defaultLowMid, .defaultHighMid, .defaultHighShelf

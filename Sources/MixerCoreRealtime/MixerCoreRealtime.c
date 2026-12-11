@@ -173,13 +173,13 @@ static uint32_t next_power_of_two(uint32_t v)
 static void channel_init_eq(MXChannelState *ch, float sample_rate)
 {
     /* band 0: low shelf  80 Hz  0 dB */
-    biquad_compute(&ch->eq[0], 0,  0.0f,   80.0f, 0.7f, sample_rate);
+    biquad_compute(&ch->eq[0], 0,  0.0f,   80.0f, 0.1f, sample_rate);
     /* band 1: low-mid peak 250 Hz  0 dB */
-    biquad_compute(&ch->eq[1], 1,  0.0f,  250.0f, 1.0f, sample_rate);
+    biquad_compute(&ch->eq[1], 1,  0.0f,  250.0f, 0.1f, sample_rate);
     /* band 2: high-mid peak 2500 Hz 0 dB */
-    biquad_compute(&ch->eq[2], 1,  0.0f, 2500.0f, 1.0f, sample_rate);
+    biquad_compute(&ch->eq[2], 1,  0.0f, 2500.0f, 0.1f, sample_rate);
     /* band 3: high shelf 10 kHz  0 dB */
-    biquad_compute(&ch->eq[3], 2,  0.0f, 10000.0f, 0.7f, sample_rate);
+    biquad_compute(&ch->eq[3], 2,  0.0f, 10000.0f, 0.1f, sample_rate);
 }
 
 /* ── Public API ─────────────────────────────────────────────────────────── */

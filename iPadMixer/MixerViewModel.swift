@@ -11,7 +11,7 @@ struct SceneSnapshot: Equatable {
 
 @MainActor
 final class MixerViewModel: ObservableObject {
-    @Published var mixer        = MixerState(channelCount: 6)
+    @Published var mixer        = MixerState(channelCount: 2)
     @Published var audioEngine  = AudioEngineController()
     @Published var selectedChannelId: UUID?
     @Published var masterGainDb: Double = 0
@@ -24,6 +24,18 @@ final class MixerViewModel: ObservableObject {
     init() {
         CrashReporter.log("view model init begin")
         selectedChannelId = mixer.channels.first?.id
+
+        NotificationCenter.default.addObserver(
+            forName: .audioChannelCountChanged,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            guard let channels = notification.object as? [MixerChannel] else { return }
+            Task { @MainActor [weak self] in
+                self?.mixer.replaceChannels(channels)
+                self?.selectedChannelId = channels.first?.id
+            }
+        }
 
         // Whenever mixer state changes → push to audio engine
         mixer.$channels
@@ -127,7 +139,7 @@ final class MixerViewModel: ObservableObject {
               let ch = selectedChannel,
               band >= 0 && band < ch.eq.bands.count else { return }
         var updated = ch.eq.bands[band]
-        updated.q = q
+        updated.q = max(0.1, min(10, q))
         mixer.setEQBand(channelId: id, band: band, eq: updated)
     }
 

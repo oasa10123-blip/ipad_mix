@@ -237,11 +237,11 @@ struct MixerStateTests {
         lc.stop();              #expect(lc.state == .stopped)
     }
 
-    @Test("Channel count defaults to 6")
+    @Test("Channel count defaults to 2")
     @MainActor
     func channelCount() {
         let mixer = MixerState()
-        #expect(mixer.channels.count == 6)
+        #expect(mixer.channels.count == 2)
     }
 
     @Test("Gain is clamped to -60…+12 dB")
@@ -280,12 +280,25 @@ struct MixerStateTests {
         #expect(mixer.channels[0].eq.bands[1].q       == 2.0)
     }
 
+    @Test("EQ Q is clamped to 0.1…10")
+    @MainActor
+    func eqQClamp() {
+        let mixer = MixerState(channelCount: 1)
+        let id = mixer.channels[0].id
+        mixer.setEQBand(channelId: id, band: 0,
+                        eq: EQBand(gainDb: 0, freqHz: 80, q: 0))
+        #expect(mixer.channels[0].eq.bands[0].q == 0.1)
+        mixer.setEQBand(channelId: id, band: 0,
+                        eq: EQBand(gainDb: 0, freqHz: 80, q: 20))
+        #expect(mixer.channels[0].eq.bands[0].q == 10)
+    }
+
     @Test("Input routing persists")
     @MainActor
     func inputRouting() {
         let mixer = MixerState(channelCount: 2)
         mixer.setInput(channelId: mixer.channels[0].id, input: .interfaceInput(1))
         #expect(mixer.channels[0].input == .interfaceInput(1))
-        #expect(mixer.channels[1].input == .none)
+        #expect(mixer.channels[1].input == .interfaceInput(1))
     }
 }

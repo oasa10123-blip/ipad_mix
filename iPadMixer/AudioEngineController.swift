@@ -28,6 +28,7 @@ final class AudioEngineController: ObservableObject {
     private var meterTimer: Timer?
     private var heartbeatTicks = 0
     private var latestChannels: [MixerChannel] = []
+    private var activeChannelCount = 2
     private var masterGain = 1.0
     private var masterMuted = false
 
@@ -180,17 +181,19 @@ final class AudioEngineController: ObservableObject {
 
         inputNode = input
         inputChannelCount = min(Int(inputFormat.channelCount), 32)
+        activeChannelCount = min(max(inputChannelCount, 1), 2)
+        updateChannelBank()
 
         channelEQs.removeAll(keepingCapacity: true)
         channelMixers.removeAll(keepingCapacity: true)
-        for _ in 0..<6 {
+        for _ in 0..<activeChannelCount {
             let eq = AVAudioUnitEQ(numberOfBands: 4)
             for (index, band) in eq.bands.enumerated() {
                 band.filterType = index == 0
                     ? .lowShelf
                     : index == 3 ? .highShelf : .parametric
                 band.frequency = [80, 250, 2500, 10000][index]
-                band.bandwidth = index == 0 || index == 3 ? 0.7 : 1
+                band.bandwidth = 10
                 band.gain = 0
             }
             let mixer = AVAudioMixerNode()
@@ -231,11 +234,31 @@ final class AudioEngineController: ObservableObject {
             for (index, band) in channel.eq.bands.enumerated() {
                 guard index < eq.bands.count else { continue }
                 eq.bands[index].frequency = band.freqHz
-                eq.bands[index].bandwidth = band.q
+                eq.bands[index].bandwidth = max(0.1, min(10, 1 / band.q))
                 eq.bands[index].gain = band.gainDb
                 eq.bands[index].bypass = !channel.eq.enabled
             }
         }
+
+    }
+
+    private func updateChannelBank() {
+        guard latestChannels.count != activeChannelCount else { return }
+        let channels = (0..<activeChannelCount).map { index in
+            if index < latestChannels.count {
+                return latestChannels[index]
+            }
+            return MixerChannel(
+                name: "CH \(index + 1)",
+                input: .interfaceInput(index),
+                output: .main
+            )
+        }
+        latestChannels = channels
+        NotificationCenter.default.post(
+            name: .audioChannelCountChanged,
+            object: channels
+        )
     }
 
     // MARK: - Metering
@@ -248,6 +271,12 @@ final class AudioEngineController: ObservableObject {
                 self?.pollMeters()
             }
         }
+    }
+
+    extension Notification.Name {
+        static let audioChannelCountChanged = Notification.Name(
+            "AudioChannelCountChanged"
+        )
     }
 
     private func stopMeterTimer() {

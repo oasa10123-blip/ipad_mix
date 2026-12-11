@@ -129,11 +129,11 @@ public enum MixerParameter: Equatable, Sendable {
 public final class MixerState: ObservableObject {
     @Published public private(set) var channels: [MixerChannel]
 
-    public init(channelCount: Int = 6) {
+    public init(channelCount: Int = 2) {
         channels = (0..<channelCount).map { i in
             MixerChannel(
                 name: "CH \(i + 1)",
-                input: i == 0 ? .interfaceInput(0) : .none,
+                input: .interfaceInput(i),
                 output: .main
             )
         }
@@ -174,7 +174,9 @@ public final class MixerState: ObservableObject {
         guard let idx = channels.firstIndex(where: { $0.id == channelId }),
               band >= 0 && band < 4
         else { return }
-        channels[idx].eq.bands[band] = eq
+        var clamped = eq
+        clamped.q = max(0.1, min(10, eq.q))
+        channels[idx].eq.bands[band] = clamped
     }
 
     public func setEQEnabled(channelId: UUID, enabled: Bool) {
