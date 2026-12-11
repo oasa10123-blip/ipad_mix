@@ -1,10 +1,15 @@
 import AVFoundation
 import Combine
 import MixerCore
+import os.log
 
 // MARK: - AudioEngineController
 @MainActor
 final class AudioEngineController: ObservableObject {
+    private static let logger = Logger(
+        subsystem: Bundle.main.bundleIdentifier ?? "com.example.iPadMixer",
+        category: "AudioEngine"
+    )
 
     // ── Published state ────────────────────────────────────────────────────
     @Published private(set) var connectionState: AudioEngineConnectionState = .stopped
@@ -79,6 +84,7 @@ final class AudioEngineController: ObservableObject {
         publishState()
 
         guard await requestMicPermission() else {
+            Self.logger.error("Microphone permission denied")
             lifecycle.didFail("Microphone permission denied")
             publishState()
             return
@@ -90,6 +96,7 @@ final class AudioEngineController: ObservableObject {
             publishState()
             startMeterTimer()
         } catch {
+            Self.logger.error("Audio engine failed to start: \(error.localizedDescription)")
             tearDown(deactivateSession: true)
             lifecycle.didFail(error.localizedDescription)
             publishState()
@@ -119,13 +126,14 @@ final class AudioEngineController: ObservableObject {
         let session = AVAudioSession.sharedInstance()
 
         try session.setCategory(.playAndRecord,
-                                mode: .measurement,          // lowest system DSP overhead
+                                mode: .default,
                                 options: [.defaultToSpeaker,
                                           .allowBluetooth,
                                           .allowBluetoothA2DP])
         try session.setPreferredSampleRate(48_000)
-        // Request a small I/O buffer; iOS may round up but we plan for the worst
-        try session.setPreferredIOBufferDuration(128.0 / 48_000.0)
+        // 256 frames is a safer target for older iPad hardware. iOS may use a
+        // larger buffer, and the processor has enough headroom for that.
+        try session.setPreferredIOBufferDuration(256.0 / 48_000.0)
         try session.setActive(true)
 
         let input       = engine.inputNode
@@ -177,12 +185,13 @@ final class AudioEngineController: ObservableObject {
         sourceNode = realtimeSource
         engine.attach(realtimeSource)
         engine.connect(realtimeSource, to: engine.mainMixerNode, format: outputFormat)
+        engine.mainMixerNode.outputVolume = 1
 
         // Tap on the input node — feeds ring buffer from the tap callback thread
         // bufferSize hint is ignored by iOS, actual size can be up to ~4096 fr;
         // our 8192-frame ring handles the worst case.
         input.installTap(onBus: 0,
-                         bufferSize: 128,
+                         bufferSize: 256,
                          format: inputFormat) { [proc] buffer, _ in
             guard let data = buffer.floatChannelData else { return }
             proc.appendInput(
@@ -316,6 +325,7 @@ final class AudioEngineController: ObservableObject {
             lifecycle.didStart()
             startMeterTimer()
         } catch {
+            Self.logger.error("Audio engine failed to restart: \(error.localizedDescription)")
             tearDown(deactivateSession: false)
             lifecycle.didFail(error.localizedDescription)
         }
@@ -331,13 +341,18 @@ final class AudioEngineController: ObservableObject {
 
     // ── Tear down ─────────────────────────────────────────────────────────
     private func tearDown(deactivateSession: Bool) {
-        inputNode?.removeTap(onBus: 0)
+        if let inputNode {
+            inputNode.removeTap(onBus: 0)
+        }
         engine.stop()
         if let sn = sourceNode { engine.detach(sn) }
         sourceNode = nil
         inputNode  = nil
         processor  = nil
         engine     = AVAudioEngine()
+        sampleRate = 0
+        bufferFrames = 0
+        ioLatencyMilliseconds = 0
         if deactivateSession {
             try? AVAudioSession.sharedInstance()
                 .setActive(false, options: .notifyOthersOnDeactivation)

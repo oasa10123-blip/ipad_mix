@@ -7,10 +7,10 @@ low-latency in-device DSP.
 ## Status
 
 Phase one includes a minimal AVAudioEngine passthrough with per-channel input
-selection, gain, pan, mute, a 64-frame preferred I/O buffer, and live session
+selection, gain, pan, mute, a 256-frame preferred I/O buffer, and live session
 metrics. Audio processing uses a preallocated C11-atomic ring buffer and
 lock-free channel controls; actual device timing may differ from the requested
-48 kHz / 64-frame settings and is reported in the app.
+48 kHz / 256-frame settings and is reported in the app.
 
 ## Core features
 

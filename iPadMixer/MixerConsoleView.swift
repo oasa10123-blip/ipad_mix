@@ -21,6 +21,7 @@ private enum MX {
     static let faderTrack    = Color(red: 0.14, green: 0.14, blue: 0.18)
     static let faderCap      = Color(red: 0.30, green: 0.30, blue: 0.35)
     static let sep           = Color(red: 0.22, green: 0.22, blue: 0.28)
+    static let background    = Color(red: 0.035, green: 0.04, blue: 0.055)
 
     static let eqColors: [Color] = [
         Color(red: 0.5, green: 0.4, blue: 1.0),
@@ -40,7 +41,7 @@ struct MixerConsoleView: View {
 
     var body: some View {
         ZStack {
-            MX.panelDark.ignoresSafeArea()
+            MX.background.ignoresSafeArea()
             VStack(spacing: 0) {
                 HeaderBar(vm: vm, showSettings: $showSettings)
                 Divider().overlay(MX.sep)
@@ -70,20 +71,35 @@ private struct HeaderBar: View {
         HStack(spacing: 18) {
             // Logo
             HStack(spacing: 8) {
-                Image(systemName: "waveform.circle.fill")
-                    .font(.system(size: 22, weight: .bold))
-                    .foregroundStyle(MX.gold)
+                ZStack {
+                    RoundedRectangle(cornerRadius: 7)
+                        .fill(MX.gold)
+                        .frame(width: 34, height: 34)
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.system(size: 18, weight: .bold))
+                        .foregroundStyle(.black)
+                }
                 VStack(alignment: .leading, spacing: 1) {
-                    Text("iPAD MIXER")
-                        .font(.system(size: 13, weight: .black, design: .rounded))
-                        .tracking(3).foregroundStyle(MX.gold)
-                    Text("DIGITAL MIXING CONSOLE")
+                    Text("MIXING STATION")
+                        .font(.system(size: 14, weight: .black, design: .rounded))
+                        .tracking(2).foregroundStyle(MX.gold)
+                    Text("iPAD DIGITAL CONSOLE")
                         .font(.system(size: 8, weight: .semibold))
-                        .tracking(2).foregroundStyle(MX.textSec)
+                        .tracking(1.8).foregroundStyle(MX.textSec)
                 }
             }
 
             divLine()
+
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(vm.audioEngine.connectionState == .running ? MX.mGreen : MX.textDim)
+                    .frame(width: 7, height: 7)
+                Text(vm.audioEngine.connectionState == .running ? "LIVE SESSION" : "STANDBY")
+                    .font(.system(size: 9, weight: .bold))
+                    .tracking(1.2)
+                    .foregroundStyle(MX.gold)
+            }
 
             // Power + metrics
             PowerButton(
@@ -280,7 +296,7 @@ private struct ChannelStrip: View {
             .padding(.vertical, 6).padding(.horizontal, 4)
             .background(MX.panelMid)
         }
-        .frame(width: 72)
+        .frame(width: 68)
         .background(isSelected ? MX.stripSel : MX.stripBg)
         .clipShape(RoundedRectangle(cornerRadius: 4))
         .overlay(
@@ -581,7 +597,7 @@ private struct MasterPanel: View {
                 .padding(.vertical, 16)
             }
         }
-        .frame(width: 300).background(MX.panelMid)
+        .frame(width: 280).background(MX.panelMid)
     }
 }
 
