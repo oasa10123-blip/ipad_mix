@@ -416,26 +416,26 @@ private enum AudioEngineError: LocalizedError {
         case .invalidFormat: "Could not create output format"
         case .processorUnavailable: "Could not allocate audio processor"
         }
+    }
+}
 
-        private final class AudioScratchBuffer: @unchecked Sendable {
-            let left: UnsafeMutablePointer<Float>
-            let right: UnsafeMutablePointer<Float>
-            private let frameCapacity: UInt32
+private final class AudioScratchBuffer: @unchecked Sendable {
+    let left: UnsafeMutablePointer<Float>
+    let right: UnsafeMutablePointer<Float>
+    private let frameCapacity: UInt32
 
-            init(frameCapacity: UInt32) {
-                self.frameCapacity = frameCapacity
-                left = .allocate(capacity: Int(frameCapacity))
-                right = .allocate(capacity: Int(frameCapacity))
-            }
+    init(frameCapacity: UInt32) {
+        self.frameCapacity = frameCapacity
+        left = .allocate(capacity: Int(frameCapacity))
+        right = .allocate(capacity: Int(frameCapacity))
+    }
 
-            deinit {
-                left.deallocate()
-                right.deallocate()
-            }
+    deinit {
+        left.deallocate()
+        right.deallocate()
+    }
 
-            func canRender(_ frameCount: UInt32) -> Bool {
-                frameCount <= frameCapacity
-            }
-        }
+    func canRender(_ frameCount: UInt32) -> Bool {
+        frameCount <= frameCapacity
     }
 }
