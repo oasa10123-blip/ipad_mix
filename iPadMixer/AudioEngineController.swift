@@ -191,25 +191,30 @@ final class AudioEngineController: ObservableObject {
         guard let outputFormat = AVAudioFormat(
             commonFormat: .pcmFormatFloat32,
             sampleRate: inputFormat.sampleRate,
-            channels: 2,
+            channels: 1,
             interleaved: false
         ) else {
             throw AudioEngineError.invalidFormat
         }
 
+        let scratch = AudioScratchBuffer(frameCapacity: 8192)
         let source = AVAudioSourceNode(format: outputFormat) {
-            [processor] _, _, frameCount, outputData in
+            [processor, scratch] _, _, frameCount, outputData in
             let buffers = UnsafeMutableAudioBufferListPointer(outputData)
-            guard buffers.count >= 2,
-                  let left = buffers[0].mData,
-                  let right = buffers[1].mData else {
+            guard buffers.count >= 1,
+                  let output = buffers[0].mData,
+                  scratch.canRender(frameCount) else {
                 return kAudio_ParamError
             }
             processor.render(
-                left: left.assumingMemoryBound(to: Float.self),
-                right: right.assumingMemoryBound(to: Float.self),
+                left: scratch.left,
+                right: scratch.right,
                 frames: Int(frameCount)
             )
+            let mono = output.assumingMemoryBound(to: Float.self)
+            for frame in 0..<Int(frameCount) {
+                mono[frame] = (scratch.left[frame] + scratch.right[frame]) * 0.5
+            }
             return noErr
         }
         sourceNode = source
@@ -410,6 +415,27 @@ private enum AudioEngineError: LocalizedError {
         case .noInput: "No audio input available"
         case .invalidFormat: "Could not create output format"
         case .processorUnavailable: "Could not allocate audio processor"
+        }
+
+        private final class AudioScratchBuffer: @unchecked Sendable {
+            let left: UnsafeMutablePointer<Float>
+            let right: UnsafeMutablePointer<Float>
+            private let frameCapacity: UInt32
+
+            init(frameCapacity: UInt32) {
+                self.frameCapacity = frameCapacity
+                left = .allocate(capacity: Int(frameCapacity))
+                right = .allocate(capacity: Int(frameCapacity))
+            }
+
+            deinit {
+                left.deallocate()
+                right.deallocate()
+            }
+
+            func canRender(_ frameCount: UInt32) -> Bool {
+                frameCount <= frameCapacity
+            }
         }
     }
 }
