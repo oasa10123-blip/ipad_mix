@@ -273,15 +273,15 @@ final class AudioEngineController: ObservableObject {
         }
     }
 
+    private func stopMeterTimer() {
+        meterTimer?.invalidate()
+        meterTimer = nil
+    }
+
     extension Notification.Name {
         static let audioChannelCountChanged = Notification.Name(
             "AudioChannelCountChanged"
         )
-    }
-
-    private func stopMeterTimer() {
-        meterTimer?.invalidate()
-        meterTimer = nil
     }
 
     private func pollMeters() {
