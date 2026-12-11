@@ -24,7 +24,7 @@ final class AudioEngineController: ObservableObject {
     private var inputNode: AVAudioInputNode?
     private var channelEQs: [AVAudioUnitEQ] = []
     private var inputGainMixers: [AVAudioMixerNode] = []
-    private var channelGates: [GateAudioUnit] = []
+    private var channelGates: [AVAudioUnitEffect] = []
     private var faderMixers: [AVAudioMixerNode] = []
     private var channelMixers: [AVAudioMixerNode] = []
     private var routeObserver: NSObjectProtocol?
