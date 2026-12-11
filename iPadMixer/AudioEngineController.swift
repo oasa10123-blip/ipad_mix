@@ -34,6 +34,7 @@ final class AudioEngineController: ObservableObject {
     private var routeObserver:       NSObjectProtocol?
     private var interruptionObserver: NSObjectProtocol?
     private var meterTimer:          Timer?
+    private var heartbeatTicks = 0
     private var latestChannels: [MixerChannel] = []
     private var masterGain = 1.0
     private var masterMuted = false
@@ -115,10 +116,12 @@ final class AudioEngineController: ObservableObject {
     // ── Start ──────────────────────────────────────────────────────────────
     func start() async {
         guard !lifecycle.startRequested else { return }
+        CrashReporter.log("audio start requested")
         lifecycle.requestStart()
         publishState()
 
         guard await requestMicPermission() else {
+            CrashReporter.log("microphone permission denied")
             Self.logger.error("Microphone permission denied")
             lifecycle.didFail("Microphone permission denied")
             publishState()
@@ -130,7 +133,12 @@ final class AudioEngineController: ObservableObject {
             lifecycle.didStart()
             publishState()
             startMeterTimer()
+            CrashReporter.log(
+                "audio running sampleRate=\(sampleRate) buffer=\(bufferFrames) " +
+                "inputs=\(inputChannelCount)"
+            )
         } catch {
+            CrashReporter.log("audio start failed: \(error.localizedDescription)")
             Self.logger.error("Audio engine failed to start: \(error.localizedDescription)")
             tearDown(deactivateSession: true)
             lifecycle.didFail(error.localizedDescription)
@@ -140,6 +148,7 @@ final class AudioEngineController: ObservableObject {
 
     // ── Stop ───────────────────────────────────────────────────────────────
     func stop() {
+        CrashReporter.log("audio stopped")
         stopMeterTimer()
         lifecycle.stop()
         tearDown(deactivateSession: true)
@@ -322,6 +331,7 @@ final class AudioEngineController: ObservableObject {
 
     // ── Metering timer (~24 Hz, non-realtime) ────────────────────────────
     private func startMeterTimer() {
+        heartbeatTicks = 0
         meterTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 24.0,
                                           repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in self?.pollMeters() }
@@ -334,6 +344,12 @@ final class AudioEngineController: ObservableObject {
     }
 
     private func pollMeters() {
+        heartbeatTicks += 1
+        if heartbeatTicks % 120 == 0 {
+            CrashReporter.log(
+                "audio heartbeat state=\(connectionState) buffer=\(bufferFrames)"
+            )
+        }
         let levels = meterValues
         meterValues = Array(repeating: 0, count: 6)
 
@@ -394,6 +410,7 @@ final class AudioEngineController: ObservableObject {
             lifecycle.didStart()
             startMeterTimer()
         } catch {
+            CrashReporter.log("audio restart failed: \(error.localizedDescription)")
             Self.logger.error("Audio engine failed to restart: \(error.localizedDescription)")
             tearDown(deactivateSession: false)
             lifecycle.didFail(error.localizedDescription)
