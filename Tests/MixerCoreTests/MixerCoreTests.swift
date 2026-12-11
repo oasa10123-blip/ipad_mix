@@ -218,5 +218,6 @@ struct MixerStateTests {
         let mixer = MixerState(channelCount: 2)
         mixer.setInput(channelId: mixer.channels[0].id, input: .interfaceInput(1))
         #expect(mixer.channels[0].input == .interfaceInput(1))
+        #expect(mixer.channels[1].input == .none)
     }
 }

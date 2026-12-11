@@ -133,7 +133,7 @@ public final class MixerState: ObservableObject {
         channels = (0..<channelCount).map { i in
             MixerChannel(
                 name: "CH \(i + 1)",
-                input: .interfaceInput(i),
+                input: i == 0 ? .interfaceInput(0) : .none,
                 output: .main
             )
         }

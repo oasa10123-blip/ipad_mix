@@ -27,7 +27,9 @@ final class AudioEngineController: ObservableObject {
     private var inputNode: AVAudioInputNode?
     private var channelMixers: [AVAudioMixerNode] = []
     private var channelEQs: [AVAudioUnitEQ] = []
+    private var channelPlayers: [AVAudioPlayerNode] = []
     private var meterValues = Array(repeating: Float(0), count: 6)
+    private var inputRouter: InputRouter?
 
     private var routeObserver:       NSObjectProtocol?
     private var interruptionObserver: NSObjectProtocol?
@@ -180,24 +182,54 @@ final class AudioEngineController: ObservableObject {
 
         channelMixers.removeAll(keepingCapacity: true)
         channelEQs.removeAll(keepingCapacity: true)
+        channelPlayers.removeAll(keepingCapacity: true)
+        var bufferPools: [InputBufferPool] = []
+        let channelFormat = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: inputFormat.sampleRate,
+            channels: 1,
+            interleaved: false
+        )
+        guard let channelFormat else {
+            throw AudioEngineError.invalidFormat
+        }
 
         for lane in 0..<6 {
             let eq = makeChannelEQ()
             let mixer = AVAudioMixerNode()
+            let player = AVAudioPlayerNode()
+            let pool = InputBufferPool(
+                format: channelFormat,
+                frameCapacity: AVAudioFrameCount(preferredBufferFrames)
+            )
+            engine.attach(player)
             engine.attach(eq)
             engine.attach(mixer)
-            engine.connect(input, to: eq, format: inputFormat)
-            engine.connect(eq, to: mixer, format: inputFormat)
-            engine.connect(mixer, to: engine.mainMixerNode, format: inputFormat)
+            engine.connect(player, to: eq, format: channelFormat)
+            engine.connect(eq, to: mixer, format: channelFormat)
+            engine.connect(mixer, to: engine.mainMixerNode, format: channelFormat)
+            channelPlayers.append(player)
             channelEQs.append(eq)
             channelMixers.append(mixer)
+            bufferPools.append(pool)
+            player.play()
         }
+
+        inputRouter = InputRouter(
+            players: channelPlayers,
+            pools: bufferPools,
+            onPeaks: { [weak self] peaks in
+                self?.dispatchMeter(peaks)
+            }
+        )
+        inputRouter?.setSelections(inputSelections(from: latestChannels))
+        let router = inputRouter
 
         input.installTap(onBus: 0,
                          bufferSize: AVAudioFrameCount(preferredBufferFrames),
                          format: inputFormat) {
-            [weak self] buffer, _ in
-            self?.updateMeter(buffer: buffer)
+            buffer, _ in
+            router?.routeInput(buffer)
         }
 
         engine.mainMixerNode.outputVolume = masterMuted ? 0 : Float(masterGain)
@@ -211,6 +243,7 @@ final class AudioEngineController: ObservableObject {
     // ── Apply mixer state to the C processor ─────────────────────────────
     private func applyChannels(_ channels: [MixerChannel]) {
         let soloActive = channels.contains { $0.solo }
+        inputRouter?.setSelections(inputSelections(from: channels))
 
         for lane in 0..<channelMixers.count {
             guard lane < channels.count else {
@@ -239,6 +272,33 @@ final class AudioEngineController: ObservableObject {
                 filter.bypass = !channel.eq.enabled
             }
         }
+
+    }
+
+    private func inputSelections(from channels: [MixerChannel]) -> [Int?] {
+        (0..<6).map { lane in
+            guard lane < channels.count,
+                  case .interfaceInput(let inputIndex) = channels[lane].input,
+                  inputIndex >= 0,
+                  inputIndex < inputChannelCount else {
+                return nil
+            }
+            return inputIndex
+        }
+    }
+
+    nonisolated private func dispatchMeter(_ peaks: [Float]) {
+        let now = ProcessInfo.processInfo.systemUptime
+        let shouldDispatch = meterDispatchLock.withLock { lastDispatch in
+            guard now - lastDispatch >= 1.0 / 24.0 else { return false }
+            lastDispatch = now
+            return true
+        }
+        guard shouldDispatch else { return }
+
+        Task { @MainActor [weak self] in
+            self?.updateMeter(peaks: peaks)
+        }
     }
 
     private func makeChannelEQ() -> AVAudioUnitEQ {
@@ -255,36 +315,9 @@ final class AudioEngineController: ObservableObject {
         return eq
     }
 
-    nonisolated private func updateMeter(buffer: AVAudioPCMBuffer) {
-        guard let channelData = buffer.floatChannelData else { return }
-        var peak = Float(0)
-        let channelCount = Int(buffer.format.channelCount)
-        let frameCount = Int(buffer.frameLength)
-        guard channelCount > 0, frameCount > 0 else { return }
-
-        for channel in 0..<channelCount {
-            let samples = channelData[channel]
-            for frame in 0..<frameCount {
-                peak = max(peak, abs(samples[frame]))
-            }
-        }
-
-        let now = ProcessInfo.processInfo.systemUptime
-        let shouldDispatch = meterDispatchLock.withLock { lastDispatch in
-            guard now - lastDispatch >= 1.0 / 24.0 else { return false }
-            lastDispatch = now
-            return true
-        }
-        guard shouldDispatch else { return }
-
-        Task { @MainActor [weak self] in
-            self?.updateMeter(peak: peak)
-        }
-    }
-
-    private func updateMeter(peak: Float) {
-        for lane in 0..<meterValues.count {
-            meterValues[lane] = max(meterValues[lane], peak)
+    private func updateMeter(peaks: [Float]) {
+        for lane in 0..<min(meterValues.count, peaks.count) {
+            meterValues[lane] = max(meterValues[lane], peaks[lane])
         }
     }
 
@@ -385,6 +418,8 @@ final class AudioEngineController: ObservableObject {
         }
         channelEQs.removeAll()
         channelMixers.removeAll()
+        channelPlayers.removeAll()
+        inputRouter = nil
         inputNode = nil
         engine     = AVAudioEngine()
         sampleRate = 0
@@ -402,13 +437,117 @@ final class AudioEngineController: ObservableObject {
     static let supportedBufferFrames = [32, 64, 128, 256, 512, 1024]
 }
 
+private final class InputBufferPool: @unchecked Sendable {
+    private let lock = OSAllocatedUnfairLock(initialState: ())
+    private let buffers: [AVAudioPCMBuffer]
+    private var availableIndices: [Int]
+
+    init(format: AVAudioFormat, frameCapacity: AVAudioFrameCount) {
+        let poolSize = 4
+        var buffers: [AVAudioPCMBuffer] = []
+        buffers.reserveCapacity(poolSize)
+        for _ in 0..<poolSize {
+            guard let buffer = AVAudioPCMBuffer(
+                pcmFormat: format,
+                frameCapacity: frameCapacity
+            ) else {
+                continue
+            }
+            buffer.frameLength = 0
+            buffers.append(buffer)
+        }
+        self.buffers = buffers
+        availableIndices = Array(buffers.indices)
+    }
+
+    func acquire() -> AVAudioPCMBuffer? {
+        lock.withLock {
+            guard !availableIndices.isEmpty else { return nil }
+            return buffers[availableIndices.removeLast()]
+        }
+    }
+
+    func release(_ buffer: AVAudioPCMBuffer) {
+        guard let index = buffers.firstIndex(where: { $0 === buffer }) else { return }
+        lock.withLock {
+            guard !availableIndices.contains(index) else { return }
+            availableIndices.append(index)
+        }
+    }
+}
+
 // MARK: - Errors
 private enum AudioEngineError: LocalizedError {
-    case noInput
+    case noInput, invalidFormat
 
     var errorDescription: String? {
         switch self {
         case .noInput: "No audio input available"
+        case .invalidFormat: "Could not create channel audio format"
         }
+    }
+}
+
+private final class InputRouter: @unchecked Sendable {
+    private let players: [AVAudioPlayerNode]
+    private let pools: [InputBufferPool]
+    private let selectionsLock = OSAllocatedUnfairLock(initialState: Array<Int?>(repeating: nil, count: 6))
+    private let onPeaks: @Sendable ([Float]) -> Void
+
+    init(players: [AVAudioPlayerNode],
+         pools: [InputBufferPool],
+         onPeaks: @escaping @Sendable ([Float]) -> Void) {
+        self.players = players
+        self.pools = pools
+        self.onPeaks = onPeaks
+    }
+
+    func setSelections(_ selections: [Int?]) {
+        selectionsLock.withLock { storedSelections in
+            storedSelections = Array(selections.prefix(6))
+            if storedSelections.count < 6 {
+                storedSelections += Array(repeating: nil, count: 6 - storedSelections.count)
+            }
+        }
+    }
+
+    func routeInput(_ buffer: AVAudioPCMBuffer) {
+        guard let channelData = buffer.floatChannelData else { return }
+        let frameCount = Int(buffer.frameLength)
+        let sourceChannelCount = Int(buffer.format.channelCount)
+        guard frameCount > 0, sourceChannelCount > 0 else { return }
+
+        let selections = selectionsLock.withLock { $0 }
+        var peaks = Array(repeating: Float(0), count: 6)
+        for lane in 0..<pools.count {
+            guard let sourceChannel = selections[lane],
+                  sourceChannel >= 0,
+                  sourceChannel < sourceChannelCount,
+                  let outputBuffer = pools[lane].acquire() else {
+                continue
+            }
+
+            guard let outputData = outputBuffer.floatChannelData?[0],
+                  outputBuffer.frameCapacity >= buffer.frameLength else {
+                pools[lane].release(outputBuffer)
+                continue
+            }
+
+            let source = channelData[sourceChannel]
+            var peak = Float(0)
+            for frame in 0..<frameCount {
+                let sample = source[frame]
+                outputData[frame] = sample
+                peak = max(peak, abs(sample))
+            }
+            outputBuffer.frameLength = buffer.frameLength
+            peaks[lane] = peak
+
+            players[lane].scheduleBuffer(outputBuffer) { [weak pool = pools[lane]] in
+                pool?.release(outputBuffer)
+            }
+        }
+
+        onPeaks(peaks)
     }
 }

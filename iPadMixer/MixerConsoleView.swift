@@ -593,6 +593,23 @@ private struct ChannelConsole: View {
                             .font(.system(size: 22, weight: .bold))
                             .foregroundStyle(MX.text)
 
+                        Picker("INPUT", selection: Binding(
+                            get: {
+                                if case .interfaceInput(let inputIndex) = channel.input {
+                                    return inputIndex
+                                }
+                                return -1
+                            },
+                            set: { vm.setInput($0) }
+                        )) {
+                            Text("None").tag(-1)
+                            ForEach(0..<max(vm.audioEngine.inputChannelCount, 1), id: \.self) {
+                                Text("Input \($0 + 1)").tag($0)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                        .frame(maxWidth: 500)
+
                         ParameterRow(title: "GAIN", value: channel.gainDb,
                                      range: -60...12) { vm.setGain($0) }
                         ParameterRow(title: "PAN", value: channel.pan,
