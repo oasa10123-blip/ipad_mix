@@ -472,14 +472,14 @@ private final class InputBufferPool: @unchecked Sendable {
             guard !availableIndices.contains(index) else { return }
             availableIndices.append(index)
         }
+    }
+}
 
-        private final class InputBufferSlot: @unchecked Sendable {
-            let buffer: AVAudioPCMBuffer
+private final class InputBufferSlot: @unchecked Sendable {
+    let buffer: AVAudioPCMBuffer
 
-            init(buffer: AVAudioPCMBuffer) {
-                self.buffer = buffer
-            }
-        }
+    init(buffer: AVAudioPCMBuffer) {
+        self.buffer = buffer
     }
 }
 
