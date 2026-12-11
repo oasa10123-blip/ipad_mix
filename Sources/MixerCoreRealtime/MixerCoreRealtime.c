@@ -48,6 +48,15 @@ static void biquad_compute(MXBiquad *bq, int type,
                             float gain_db, float freq_hz,
                             float q, float sample_rate)
 {
+    if (gain_db == 0.0f) {
+        atomic_store_explicit(&bq->b0, 1.0f, memory_order_relaxed);
+        atomic_store_explicit(&bq->b1, 0.0f, memory_order_relaxed);
+        atomic_store_explicit(&bq->b2, 0.0f, memory_order_relaxed);
+        atomic_store_explicit(&bq->a1, 0.0f, memory_order_relaxed);
+        atomic_store_explicit(&bq->a2, 0.0f, memory_order_relaxed);
+        return;
+    }
+
     float A  = powf(10.0f, gain_db / 40.0f);
     float w0 = 2.0f * (float)M_PI * freq_hz / sample_rate;
     float cw = cosf(w0);
