@@ -1,6 +1,13 @@
-import Foundation
+import AVFoundation
 import Combine
 import MixerCore
+
+/// A captured snapshot of all recallable console state.
+struct SceneSnapshot: Equatable {
+    let channels: [MixerChannel]
+    let masterGainDb: Double
+    let masterMuted: Bool
+}
 
 @MainActor
 final class MixerViewModel: ObservableObject {
@@ -9,6 +16,8 @@ final class MixerViewModel: ObservableObject {
     @Published var selectedChannelId: UUID?
     @Published var masterGainDb: Double = 0
     @Published var masterMuted = false
+    @Published private(set) var scenes: [Int: SceneSnapshot] = [:]
+    @Published private(set) var activeScene: Int?
 
     private var cancellables = Set<AnyCancellable>()
 
@@ -35,40 +44,63 @@ final class MixerViewModel: ObservableObject {
     // ── Convenience accessors ──────────────────────────────────────────────
     var status: String { audioEngine.statusText }
 
+    var channelCount: Int { mixer.channels.count }
+
     var selectedChannel: MixerChannel? {
         guard let id = selectedChannelId else { return nil }
         return mixer.channels.first { $0.id == id }
     }
 
     // ── Channel parameter setters ──────────────────────────────────────────
+    func setGain(channelId: UUID, _ value: Double) {
+        mixer.apply(ControlChange(source: .touch, channelId: channelId,
+                                  parameter: .gainDb, value: value))
+    }
+
     func setGain(_ value: Double) {
         guard let id = selectedChannelId else { return }
-        mixer.apply(ControlChange(source: .touch, channelId: id,
-                                  parameter: .gainDb, value: value))
+        setGain(channelId: id, value: value)
+    }
+
+    func setPan(channelId: UUID, _ value: Double) {
+        mixer.apply(ControlChange(source: .touch, channelId: channelId,
+                                  parameter: .pan, value: value))
     }
 
     func setPan(_ value: Double) {
         guard let id = selectedChannelId else { return }
-        mixer.apply(ControlChange(source: .touch, channelId: id,
-                                  parameter: .pan, value: value))
+        setPan(channelId: id, value: value)
+    }
+
+    func toggleMute(channelId: UUID) {
+        guard let channel = mixer.channels.first(where: { $0.id == channelId }) else { return }
+        mixer.setMute(channelId: channelId, muted: !channel.mute)
     }
 
     func toggleMute() {
-        guard let id = selectedChannelId,
-              let ch = selectedChannel else { return }
-        mixer.setMute(channelId: id, muted: !ch.mute)
+        guard let id = selectedChannelId else { return }
+        toggleMute(channelId: id)
+    }
+
+    func toggleSolo(channelId: UUID) {
+        guard let channel = mixer.channels.first(where: { $0.id == channelId }) else { return }
+        mixer.setSolo(channelId: channelId, soloed: !channel.solo)
     }
 
     func toggleSolo() {
-        guard let id = selectedChannelId,
-              let ch = selectedChannel else { return }
-        mixer.setSolo(channelId: id, soloed: !ch.solo)
+        guard let id = selectedChannelId else { return }
+        toggleSolo(channelId: id)
+    }
+
+    /// Route a lane to a hardware input channel (index), or disconnect it.
+    func setInput(channelId: UUID, index: Int) {
+        mixer.setInput(channelId: channelId,
+                       input: index < 0 ? .none : .interfaceInput(index))
     }
 
     func setInput(_ index: Int) {
         guard let id = selectedChannelId else { return }
-        mixer.setInput(channelId: id,
-                       input: index < 0 ? .none : .interfaceInput(index))
+        setInput(channelId: id, index: index)
     }
 
     // ── EQ setters ─────────────────────────────────────────────────────────
@@ -105,6 +137,29 @@ final class MixerViewModel: ObservableObject {
         mixer.setEQEnabled(channelId: id, enabled: !ch.eq.enabled)
     }
 
+    // ── Scene memory ───────────────────────────────────────────────────────
+    func storeScene(_ slot: Int) {
+        CrashReporter.log("scene stored slot=\(slot)")
+        scenes[slot] = SceneSnapshot(
+            channels: mixer.channels,
+            masterGainDb: masterGainDb,
+            masterMuted: masterMuted
+        )
+    }
+
+    func recallScene(_ slot: Int) {
+        guard let snapshot = scenes[slot] else { return }
+        CrashReporter.log("scene recalled slot=\(slot)")
+        mixer.replaceChannels(snapshot.channels)
+        masterGainDb = snapshot.masterGainDb
+        masterMuted = snapshot.masterMuted
+        audioEngine.updateMasterGain(snapshot.masterGainDb)
+        audioEngine.updateMasterMute(snapshot.masterMuted)
+        activeScene = slot
+    }
+
+    var sceneFilled: (Int) -> Bool { { scenes[$0] != nil } }
+
     // ── Engine control ──────────────────────────────────────────────────────
     func toggleAudioEngine() async { await audioEngine.toggle() }
 
@@ -126,5 +181,24 @@ final class MixerViewModel: ObservableObject {
     func peakLevel(for channelIndex: Int) -> Float {
         guard channelIndex < audioEngine.peakLevels.count else { return 0 }
         return audioEngine.peakLevels[channelIndex]
+    }
+
+    /// Aggregate master bus meters derived from live lane peaks.
+    var masterPeakLeft: Float {
+        var peak: Float = 0
+        for (index, channel) in mixer.channels.enumerated()
+        where channel.pan <= 0 {
+            peak = max(peak, audioEngine.peakLevels[index])
+        }
+        return peak
+    }
+
+    var masterPeakRight: Float {
+        var peak: Float = 0
+        for (index, channel) in mixer.channels.enumerated()
+        where channel.pan >= 0 {
+            peak = max(peak, audioEngine.peakLevels[index])
+        }
+        return peak
     }
 }

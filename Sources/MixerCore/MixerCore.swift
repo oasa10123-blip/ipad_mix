@@ -185,4 +185,9 @@ public final class MixerState: ObservableObject {
 
     // MARK: Derived
     public var anySoloed: Bool { channels.contains { $0.solo } }
+
+    /// Replace the whole channel bank (scene recall / bulk restore).
+    public func replaceChannels(_ newChannels: [MixerChannel]) {
+        channels = newChannels
+    }
 }

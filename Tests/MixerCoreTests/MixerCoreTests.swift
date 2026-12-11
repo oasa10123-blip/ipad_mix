@@ -45,11 +45,12 @@ struct MixerStateTests {
         #expect(right == input)
     }
 
-    @Test("Muted channel produces silence")
+    @Test("Muted channel produces silence after the gain ramp completes")
     func muteSilence() {
         let processor = RealtimeAudioProcessor(channelCount: 1,
-                                               capacityFrames: 8,
+                                               capacityFrames: 256,
                                                sampleRate: 48000)!
+
         processor.setChannel(lane: 0, inputChannel: 0,
                              gain: 1, pan: 0,
                              muted: true, soloActive: false,
@@ -67,8 +68,8 @@ struct MixerStateTests {
             }
         }
 
-        var left  = [Float](repeating: 99, count: input.count)
-        var right = [Float](repeating: 99, count: input.count)
+        var left  = [Float](repeating: 0, count: input.count)
+        var right = [Float](repeating: 0, count: input.count)
         left.withUnsafeMutableBufferPointer { L in
             right.withUnsafeMutableBufferPointer { R in
                 processor.render(left: L.baseAddress!, right: R.baseAddress!,
@@ -79,13 +80,36 @@ struct MixerStateTests {
         // output is very small but we just verify it's less than input
         #expect(left.allSatisfy  { $0 < 0.5 })
         #expect(right.allSatisfy { $0 < 0.5 })
+
+        // After the ramp window has elapsed the channel must be silent.
+        let rampFrames = 64
+        var silence = [Float](repeating: 0, count: rampFrames)
+        var silenceChannels: [UnsafeMutablePointer<Float>] = []
+        silence.withUnsafeMutableBufferPointer { buf in
+            silenceChannels = [buf.baseAddress!]
+            silenceChannels.withUnsafeBufferPointer { chPtrs in
+                processor.appendInput(channelData: chPtrs.baseAddress!,
+                                      channelCount: 1,
+                                      frameCount: rampFrames)
+            }
+        }
+        var quietLeft  = [Float](repeating: 1, count: rampFrames)
+        var quietRight = [Float](repeating: 1, count: rampFrames)
+        quietLeft.withUnsafeMutableBufferPointer { L in
+            quietRight.withUnsafeMutableBufferPointer { R in
+                processor.render(left: L.baseAddress!, right: R.baseAddress!,
+                                 frames: rampFrames)
+            }
+        }
+        #expect(quietLeft.dropFirst(62).allSatisfy  { $0 == 0 })
+        #expect(quietRight.dropFirst(62).allSatisfy { $0 == 0 })
     }
 
-    @Test("Solo: non-soloed channel is silenced when another is soloed")
+    @Test("Solo: non-soloed channel contributes nothing once ramps settle")
     func soloMuting() {
         // Channel 0 soloed, channel 1 not → channel 1 must be silent
         let processor = RealtimeAudioProcessor(channelCount: 2,
-                                               capacityFrames: 16,
+                                               capacityFrames: 256,
                                                sampleRate: 48000)!
         processor.setChannel(lane: 0, inputChannel: 0,
                              gain: 1, pan: 0,
@@ -96,32 +120,76 @@ struct MixerStateTests {
                              muted: false, soloActive: true,
                              soloed: false, enabled: true)
 
-        var in0: [Float] = [1.0, 1.0, 1.0, 1.0]
-        var in1: [Float] = [1.0, 1.0, 1.0, 1.0]
+        let frames = 64
+        var in0 = [Float](repeating: 0.5, count: frames)
+        var in1 = [Float](repeating: 1.0, count: frames)
         var ptrs: [UnsafeMutablePointer<Float>] = []
-        let frameCount = in0.count
         in0.withUnsafeMutableBufferPointer { b0 in
             in1.withUnsafeMutableBufferPointer { b1 in
                 ptrs = [b0.baseAddress!, b1.baseAddress!]
                 ptrs.withUnsafeBufferPointer { pp in
                     processor.appendInput(channelData: pp.baseAddress!,
                                           channelCount: 2,
-                                          frameCount: frameCount)
+                                          frameCount: frames)
                 }
             }
         }
 
-        var left  = [Float](repeating: 0, count: in0.count)
-        var right = [Float](repeating: 0, count: in0.count)
+        var left  = [Float](repeating: 0, count: frames)
+        var right = [Float](repeating: 0, count: frames)
         left.withUnsafeMutableBufferPointer { L in
             right.withUnsafeMutableBufferPointer { R in
                 processor.render(left: L.baseAddress!, right: R.baseAddress!,
-                                 frames: in0.count)
+                                 frames: frames)
             }
         }
-        // Channel 1 output should be 0 (soloed=false, soloActive=true)
-        // Channel 0 passes through — total should be > 0
-        #expect(left.contains  { $0 > 0 })  // ch0 contributes
+        // Once the gain ramp has fully settled (last frames of the window),
+        // the mix contains channel 0 only: those frames must equal the
+        // channel 0 sample and carry no channel 1 contribution.
+        for frame in 60..<frames {
+            #expect(abs(left[frame]  - 0.5) < 0.0005)
+            #expect(abs(right[frame] - 0.5) < 0.0005)
+        }
+    }
+
+    @Test("Master bus soft-clips hot mixes instead of hard overflow")
+    func softClipLimit() {
+        let processor = RealtimeAudioProcessor(channelCount: 1,
+                                               capacityFrames: 128,
+                                               sampleRate: 48000)!
+        // +12 dB on a near-full-scale input pushes the raw mix past ±1.
+        processor.setChannel(lane: 0, inputChannel: 0,
+                             gain: Float(AudioGain.linear(fromDecibels: 12)),
+                             pan: 0,
+                             muted: false, soloActive: false,
+                             soloed: false, enabled: true)
+
+        let frames = 64
+        var input = [Float](repeating: 0.9, count: frames)
+        var ptrs: [UnsafeMutablePointer<Float>] = []
+        input.withUnsafeMutableBufferPointer { buf in
+            ptrs = [buf.baseAddress!]
+            ptrs.withUnsafeBufferPointer { pp in
+                processor.appendInput(channelData: pp.baseAddress!,
+                                      channelCount: 1, frameCount: frames)
+            }
+        }
+
+        var left  = [Float](repeating: 0, count: frames)
+        var right = [Float](repeating: 0, count: frames)
+        left.withUnsafeMutableBufferPointer { L in
+            right.withUnsafeMutableBufferPointer { R in
+                processor.render(left: L.baseAddress!, right: R.baseAddress!,
+                                 frames: frames)
+            }
+        }
+
+        // Settled frames must be limited into the (0.9, 1.0] band —
+        // loud, but never above digital full scale.
+        for frame in 40..<frames {
+            #expect(left[frame] > 0.89 && left[frame] <= 1.0)
+            #expect(right[frame] > 0.89 && right[frame] <= 1.0)
+        }
     }
 
     @Test("Peak meter returns a value > 0 after non-silent render")

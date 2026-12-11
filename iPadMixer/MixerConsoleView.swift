@@ -1,6 +1,8 @@
 import SwiftUI
 import MixerCore
 
+// MARK: - Console palette
+
 private enum MX {
     static let background = Color(red: 0.043, green: 0.051, blue: 0.067)
     static let panel = Color(red: 0.075, green: 0.086, blue: 0.109)
@@ -22,13 +24,17 @@ private enum MX {
         Color(red: 0.66, green: 0.45, blue: 0.90),
         Color(red: 0.08, green: 0.64, blue: 0.65)
     ]
+
+    static func dBLabel(_ value: Double) -> String {
+        value <= -59.9 ? "-∞" : String(format: "%+.1f", value)
+    }
 }
 
 private enum MixerTab: String, CaseIterable {
-    case faders = "FAD"
-    case channel = "CH"
+    case faders = "FADERS"
+    case channel = "CHANNEL"
     case eq = "EQ"
-    case scenes = "SCENE"
+    case scenes = "SCENES"
 }
 
 struct MixerConsoleView: View {
@@ -51,7 +57,7 @@ struct MixerConsoleView: View {
                     case .eq:
                         EQConsole(vm: vm)
                     case .scenes:
-                        SceneConsole()
+                        SceneConsole(vm: vm)
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -63,6 +69,8 @@ struct MixerConsoleView: View {
         }
     }
 }
+
+// MARK: - Header
 
 private struct HeaderView: View {
     @ObservedObject var vm: MixerViewModel
@@ -85,7 +93,7 @@ private struct HeaderView: View {
                         Text("MIX DSP")
                             .font(.system(size: 15, weight: .black, design: .rounded))
                             .tracking(1.8)
-                        Text("6CH")
+                        Text("\(vm.channelCount)CH")
                             .font(.system(size: 8, weight: .black))
                             .foregroundStyle(.black)
                             .padding(.horizontal, 5).padding(.vertical, 2)
@@ -124,8 +132,19 @@ private struct HeaderView: View {
                    ? "\(vm.audioEngine.bufferFrames)" : "—")
             Metric(title: "LAT", value: vm.audioEngine.ioLatencyMilliseconds > 0
                    ? String(format: "%.1fms", vm.audioEngine.ioLatencyMilliseconds) : "—")
+            Metric(title: "IN", value: vm.audioEngine.inputChannelCount > 0
+                   ? "\(vm.audioEngine.inputChannelCount)" : "—")
 
             Spacer()
+
+            if let scene = vm.activeScene {
+                Text("SCENE \(String(format: "%02d", scene))")
+                    .font(.system(size: 9, weight: .black, design: .monospaced))
+                    .foregroundStyle(MX.accent)
+                    .padding(.horizontal, 8).padding(.vertical, 4)
+                    .background(Capsule().fill(MX.panel2))
+                    .overlay(Capsule().stroke(MX.accent.opacity(0.6)))
+            }
 
             Button { showSettings = true } label: {
                 Image(systemName: "gearshape.fill")
@@ -217,7 +236,7 @@ private struct TabBar: View {
                 .buttonStyle(.plain)
             }
             Spacer()
-            Text("USB / INPUT")
+            Text("USB-C ROUTING")
                 .font(.system(size: 8, weight: .bold, design: .monospaced))
                 .foregroundStyle(MX.dim)
                 .padding(.trailing, 12)
@@ -230,24 +249,33 @@ private struct TabBar: View {
     }
 }
 
+// MARK: - Fader page
+
 private struct FaderConsole: View {
     @ObservedObject var vm: MixerViewModel
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
+            HStack(alignment: .top, spacing: 8) {
                 ForEach(Array(vm.mixer.channels.enumerated()), id: \.element.id) { index, channel in
                     ChannelStrip(
                         channel: channel,
                         index: index,
                         selected: vm.selectedChannelId == channel.id,
                         peak: vm.peakLevel(for: index),
-                        vm: vm
+                        inputCount: vm.audioEngine.inputChannelCount,
+                        onSelect: { vm.selectedChannelId = channel.id },
+                        onGain: { vm.setGain(channelId: channel.id, $0) },
+                        onPan: { vm.setPan(channelId: channel.id, $0) },
+                        onMute: { vm.toggleMute(channelId: channel.id) },
+                        onSolo: { vm.toggleSolo(channelId: channel.id) },
+                        onInput: { vm.setInput(channelId: channel.id, index: $0) }
                     )
                 }
+                Rectangle().fill(MX.line).frame(width: 1).padding(.vertical, 8)
                 MasterStrip(vm: vm)
             }
-            .padding(.horizontal, 10).padding(.vertical, 8)
+            .padding(.horizontal, 10).padding(.vertical, 10)
         }
         .background(
             LinearGradient(colors: [MX.background, Color(red: 0.025, green: 0.03, blue: 0.04)],
@@ -256,17 +284,33 @@ private struct FaderConsole: View {
     }
 }
 
+// MARK: - Channel strip
+
 private struct ChannelStrip: View {
     let channel: MixerChannel
     let index: Int
     let selected: Bool
     let peak: Float
-    @ObservedObject var vm: MixerViewModel
+    let inputCount: Int
+    let onSelect: () -> Void
+    let onGain: (Double) -> Void
+    let onPan: (Double) -> Void
+    let onMute: () -> Void
+    let onSolo: () -> Void
+    let onInput: (Int) -> Void
 
     private var color: Color { MX.channelColors[index % MX.channelColors.count] }
 
+    private var inputLabel: String {
+        if case .interfaceInput(let inputIndex) = channel.input {
+            return "IN \(inputIndex + 1)"
+        }
+        return "NO INPUT"
+    }
+
     var body: some View {
         VStack(spacing: 5) {
+            // Scribble strip
             Text("CH \(index + 1)")
                 .font(.system(size: 9, weight: .black, design: .monospaced))
                 .foregroundStyle(color)
@@ -277,47 +321,53 @@ private struct ChannelStrip: View {
                     Rectangle().fill(color).frame(height: 2)
                 }
 
-            GainKnob(value: channel.gainDb, color: color) {
-                vm.selectedChannelId = channel.id
-                vm.setGain($0)
+            // Input routing selector
+            Menu {
+                Button("None") { onInput(-1) }
+                ForEach(0..<max(inputCount, 1), id: \.self) { inputIndex in
+                    Button("Input \(inputIndex + 1)") { onInput(inputIndex) }
+                }
+            } label: {
+                HStack(spacing: 3) {
+                    Text(inputLabel)
+                        .font(.system(size: 8, weight: .bold, design: .monospaced))
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 7, weight: .bold))
+                }
+                .foregroundStyle(MX.text)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 4)
+                .background(RoundedRectangle(cornerRadius: 4).fill(MX.panel))
+                .overlay(RoundedRectangle(cornerRadius: 4).stroke(MX.line))
             }
+
+            // Trim knob
+            TrimKnob(value: channel.gainDb, color: color, onChange: onGain)
 
             HStack(alignment: .bottom, spacing: 5) {
                 VUMeter(level: peak)
-                    .frame(width: 18)
-                VerticalFader(value: channel.gainDb, color: color) {
-                    vm.selectedChannelId = channel.id
-                    vm.setGain($0)
-                }
-                .frame(width: 38)
+                    .frame(width: 16)
+                VerticalFader(value: channel.gainDb, color: color, onChange: onGain)
+                    .frame(width: 40)
             }
-            .frame(height: 210)
+            .frame(height: 214)
 
-            Text(channel.gainDb <= -59.9 ? "-∞ dB" : String(format: "%+.1f dB", channel.gainDb))
+            Text(MX.dBLabel(channel.gainDb) + " dB")
                 .font(.system(size: 8, weight: .bold, design: .monospaced))
                 .foregroundStyle(MX.text)
                 .padding(.vertical, 3)
                 .frame(maxWidth: .infinity)
                 .background(Color.black.opacity(0.7))
 
-            PanControl(value: channel.pan) {
-                vm.selectedChannelId = channel.id
-                vm.setPan($0)
-            }
+            PanKnob(value: channel.pan, onChange: onPan)
 
             HStack(spacing: 4) {
-                ConsoleButton(title: "M", active: channel.mute, color: MX.red) {
-                    vm.selectedChannelId = channel.id
-                    vm.toggleMute()
-                }
-                ConsoleButton(title: "S", active: channel.solo, color: MX.accent) {
-                    vm.selectedChannelId = channel.id
-                    vm.toggleSolo()
-                }
+                ConsoleButton(title: "M", active: channel.mute, color: MX.red, action: onMute)
+                ConsoleButton(title: "S", active: channel.solo, color: MX.accent, action: onSolo)
             }
         }
         .padding(7)
-        .frame(width: 92)
+        .frame(width: 96)
         .background(
             LinearGradient(colors: [MX.panel2, MX.panel, Color(red: 0.055, green: 0.063, blue: 0.078)],
                            startPoint: .top, endPoint: .bottom)
@@ -328,15 +378,17 @@ private struct ChannelStrip: View {
                 .stroke(selected ? MX.accent : MX.line, lineWidth: selected ? 2 : 1)
         )
         .shadow(color: selected ? MX.accent.opacity(0.25) : .clear, radius: 8)
-        .onTapGesture { vm.selectedChannelId = channel.id }
+        .onTapGesture { onSelect() }
     }
 }
+
+// MARK: - Master strip
 
 private struct MasterStrip: View {
     @ObservedObject var vm: MixerViewModel
 
     var body: some View {
-        VStack(spacing: 6) {
+        VStack(spacing: 5) {
             Text("MASTER")
                 .font(.system(size: 9, weight: .black, design: .monospaced))
                 .foregroundStyle(MX.accent)
@@ -346,35 +398,39 @@ private struct MasterStrip: View {
                     Rectangle().fill(MX.accent).frame(height: 2)
                 }
 
-            HStack(alignment: .bottom, spacing: 6) {
-                VUMeter(level: vm.peakLevel(for: 0))
-                    .frame(width: 18)
-                VUMeter(level: vm.peakLevel(for: 1))
-                    .frame(width: 18)
+            Text("MAIN BUS LR")
+                .font(.system(size: 7, weight: .bold, design: .monospaced))
+                .foregroundStyle(MX.secondary)
+
+            HStack(alignment: .bottom, spacing: 5) {
+                VUMeter(level: vm.masterPeakLeft)
+                    .frame(width: 16)
+                VUMeter(level: vm.masterPeakRight)
+                    .frame(width: 16)
                 VerticalFader(value: vm.masterGainDb, color: MX.accent) {
                     vm.setMasterGain($0)
                 }
-                .frame(width: 38)
+                .frame(width: 40)
             }
-            .frame(height: 210)
+            .frame(height: 214)
 
-            Text(String(format: "%+.1f dB", vm.masterGainDb))
+            Text(MX.dBLabel(vm.masterGainDb) + " dB")
                 .font(.system(size: 8, weight: .bold, design: .monospaced))
                 .foregroundStyle(MX.text)
                 .padding(.vertical, 3).frame(maxWidth: .infinity)
                 .background(Color.black.opacity(0.7))
 
-            Text("L / R")
+            Text("L   /   R")
                 .font(.system(size: 8, weight: .bold, design: .monospaced))
                 .foregroundStyle(MX.secondary)
-                .frame(height: 28)
+                .frame(height: 22)
 
             ConsoleButton(title: "MUTE", active: vm.masterMuted, color: MX.red) {
                 vm.toggleMasterMute()
             }
         }
         .padding(7)
-        .frame(width: 112)
+        .frame(width: 118)
         .background(LinearGradient(colors: [MX.panel2, MX.panel],
                                    startPoint: .top, endPoint: .bottom))
         .clipShape(RoundedRectangle(cornerRadius: 8))
@@ -382,7 +438,9 @@ private struct MasterStrip: View {
     }
 }
 
-private struct GainKnob: View {
+// MARK: - Strip widgets
+
+private struct TrimKnob: View {
     let value: Double
     let color: Color
     let onChange: (Double) -> Void
@@ -392,26 +450,26 @@ private struct GainKnob: View {
         ZStack {
             Circle()
                 .fill(Color.black.opacity(0.7))
-                .frame(width: 54, height: 54)
+                .frame(width: 52, height: 52)
             Circle()
                 .trim(from: 0.08, to: 0.92)
                 .stroke(MX.line, style: StrokeStyle(lineWidth: 4, lineCap: .round))
                 .rotationEffect(.degrees(90))
-                .frame(width: 54, height: 54)
+                .frame(width: 52, height: 52)
             Circle()
                 .trim(from: 0.08, to: 0.08 + 0.84 * normalizedValue)
                 .stroke(color, style: StrokeStyle(lineWidth: 4, lineCap: .round))
                 .rotationEffect(.degrees(90))
-                .frame(width: 54, height: 54)
+                .frame(width: 52, height: 52)
             Circle()
                 .fill(LinearGradient(colors: [MX.raised, MX.panel],
                                      startPoint: .topLeading, endPoint: .bottomTrailing))
-                .frame(width: 40, height: 40)
+                .frame(width: 38, height: 38)
                 .overlay(Circle().stroke(MX.line))
             RoundedRectangle(cornerRadius: 1)
                 .fill(color)
-                .frame(width: 3, height: 11)
-                .offset(y: -13)
+                .frame(width: 3, height: 10)
+                .offset(y: -12)
                 .rotationEffect(.degrees(-135 + normalizedValue * 270))
         }
         .gesture(
@@ -431,43 +489,111 @@ private struct GainKnob: View {
     }
 }
 
+private struct PanKnob: View {
+    let value: Double
+    let onChange: (Double) -> Void
+    @State private var startValue = 0.0
+
+    private var angle: Double { value * 70 }
+
+    var body: some View {
+        VStack(spacing: 1) {
+            ZStack {
+                Circle()
+                    .fill(Color.black.opacity(0.7))
+                    .frame(width: 40, height: 40)
+                Circle()
+                    .stroke(MX.line, lineWidth: 3)
+                    .frame(width: 40, height: 40)
+                Rectangle().fill(MX.line).frame(width: 1, height: 8).offset(y: -14)
+                Rectangle().fill(MX.blue).frame(width: 1, height: 8).offset(y: 14)
+                Circle()
+                    .fill(LinearGradient(colors: [MX.raised, MX.panel],
+                                         startPoint: .topLeading, endPoint: .bottomTrailing))
+                    .frame(width: 28, height: 28)
+                    .overlay(Circle().stroke(MX.secondary.opacity(0.4)))
+                RoundedRectangle(cornerRadius: 1)
+                    .fill(MX.accent)
+                    .frame(width: 2, height: 9)
+                    .offset(y: -9)
+                    .rotationEffect(.degrees(angle))
+            }
+            .gesture(
+                DragGesture(minimumDistance: 1)
+                    .onChanged { drag in
+                        let next = max(-1, min(1, startValue - drag.translation.width / 80))
+                        onChange(next)
+                    }
+                    .onEnded { _ in startValue = value }
+            )
+            .onAppear { startValue = value }
+            .onChange(of: value) { _, next in startValue = next }
+
+            Text(value == 0 ? "C" : value < 0 ? "L\(Int(abs(value) * 100))" : "R\(Int(value * 100))")
+                .font(.system(size: 7, weight: .bold, design: .monospaced))
+                .foregroundStyle(MX.secondary)
+        }
+    }
+}
+
 private struct VerticalFader: View {
     let value: Double
     let color: Color
     let onChange: (Double) -> Void
 
+    private static let scaleMarks: [(Double, Bool)] = [
+        (12, true), (6, false), (0, true), (-6, false), (-12, false),
+        (-24, false), (-36, false), (-48, false), (-60, true)
+    ]
+
+    private static var normalized: (Double) -> Double { { (max(-60, min(12, $0)) + 60) / 72 } }
+
     var body: some View {
         GeometryReader { geometry in
             let height = geometry.size.height
-            let normalized = CGFloat((max(-60, min(12, value)) + 60) / 72)
+            let norm = Self.normalized(value)
             ZStack(alignment: .bottom) {
                 RoundedRectangle(cornerRadius: 5)
                     .fill(Color.black)
                     .overlay(RoundedRectangle(cornerRadius: 5).stroke(MX.line))
-                Rectangle()
-                    .fill(color.opacity(0.65))
-                    .frame(width: 4, height: max(0, height * normalized))
-                    .overlay(alignment: .top) {
-                        Rectangle().fill(MX.accent).frame(width: 14, height: 1)
-                            .offset(y: height * (1 - CGFloat((0 + 60) / 72)))
+
+                // dB scale ticks
+                ForEach(Self.scaleMarks, id: \.0) { mark in
+                    let markNorm = Self.normalized(mark.0)
+                    HStack(spacing: 2) {
+                        Rectangle()
+                            .fill(mark.1 ? MX.secondary : MX.dim)
+                            .frame(width: mark.1 ? 8 : 5, height: 1)
+                        if mark.1 {
+                            Text(mark.0 >= 0 ? "+\(Int(mark.0))" : "\(Int(mark.0))")
+                                .font(.system(size: 6, weight: .bold, design: .monospaced))
+                                .foregroundStyle(MX.dim)
+                        }
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .position(x: geometry.size.width - 4,
+                              y: height - 3 - (height - 12) * markNorm)
+                }
+
+                Rectangle()
+                    .fill(color.opacity(0.6))
+                    .frame(width: 4, height: max(0, height * norm))
+
                 RoundedRectangle(cornerRadius: 3)
                     .fill(LinearGradient(colors: [MX.raised, MX.panel, MX.raised],
                                          startPoint: .top, endPoint: .bottom))
-                    .frame(width: 38, height: 26)
-                    .position(x: geometry.size.width / 2,
-                              y: max(13, height - 13 - (height - 26) * normalized))
+                    .frame(width: 40, height: 24)
                     .overlay(
                         RoundedRectangle(cornerRadius: 3)
                             .stroke(MX.secondary.opacity(0.45))
                     )
                     .overlay {
                         Rectangle()
-                            .fill(MX.text)
-                            .frame(width: 36, height: 2)
-                            .position(x: geometry.size.width / 2,
-                                      y: max(13, height - 13 - (height - 26) * normalized))
+                            .fill(Color.white.opacity(0.85))
+                            .frame(width: 34, height: 2)
                     }
+                    .position(x: geometry.size.width / 2,
+                              y: max(12, height - 12 - (height - 24) * norm))
             }
             .contentShape(Rectangle())
             .gesture(
@@ -484,57 +610,40 @@ private struct VerticalFader: View {
 
 private struct VUMeter: View {
     let level: Float
+    @State private var hold: Float = 0
 
     var body: some View {
         GeometryReader { geometry in
+            let height = geometry.size.height
+            let levelNorm = CGFloat(min(1, max(0, level)))
+            let holdNorm = CGFloat(min(1, max(0, hold)))
             ZStack(alignment: .bottom) {
                 RoundedRectangle(cornerRadius: 3).fill(Color.black)
                     .overlay(RoundedRectangle(cornerRadius: 3).stroke(MX.line))
+
                 RoundedRectangle(cornerRadius: 2)
                     .fill(
                         LinearGradient(colors: [MX.green, MX.green, MX.accent, MX.red],
                                        startPoint: .bottom, endPoint: .top)
                     )
-                    .frame(height: geometry.size.height * CGFloat(min(1, max(0, level))))
-                    .shadow(color: MX.green.opacity(0.45), radius: 4)
+                    .frame(height: max(0, height * levelNorm))
+                    .opacity(level > 0 ? 1 : 0.15)
+
+                // Peak-hold indicator
+                Rectangle()
+                    .fill(MX.text)
+                    .frame(height: 1)
+                    .offset(y: -height * holdNorm + 1)
+
                 VStack(spacing: 3) {
                     ForEach(0..<19, id: \.self) { _ in
                         Rectangle().fill(Color.black.opacity(0.72)).frame(height: 1)
                     }
                 }
             }
-        }
-    }
-}
-
-private struct PanControl: View {
-    let value: Double
-    let onChange: (Double) -> Void
-
-    var body: some View {
-        VStack(spacing: 1) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 8)
-                    .fill(LinearGradient(colors: [MX.blue.opacity(0.55), MX.panel, MX.red.opacity(0.55)],
-                                         startPoint: .leading, endPoint: .trailing))
-                    .frame(height: 16)
-                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(MX.line))
-                Rectangle().fill(MX.text.opacity(0.5)).frame(width: 1, height: 12)
-                RoundedRectangle(cornerRadius: 2)
-                    .fill(MX.raised)
-                    .frame(width: 10, height: 14)
-                    .offset(x: CGFloat(value) * 25)
-                    .overlay(RoundedRectangle(cornerRadius: 2).stroke(MX.accent))
+            .onChange(of: level) { _, next in
+                hold = max(hold * 0.965, next)
             }
-            .gesture(
-                DragGesture(minimumDistance: 1)
-                    .onChanged { drag in
-                        onChange(max(-1, min(1, Double(drag.location.x / 68) * 2 - 1)))
-                    }
-            )
-            Text(value == 0 ? "C" : value < 0 ? "L\(Int(abs(value) * 100))" : "R\(Int(value * 100))")
-                .font(.system(size: 7, weight: .bold, design: .monospaced))
-                .foregroundStyle(MX.secondary)
         }
     }
 }
@@ -557,6 +666,8 @@ private struct ConsoleButton: View {
         .buttonStyle(.plain)
     }
 }
+
+// MARK: - Channel page
 
 private struct ChannelConsole: View {
     @ObservedObject var vm: MixerViewModel
@@ -593,35 +704,60 @@ private struct ChannelConsole: View {
                             .font(.system(size: 22, weight: .bold))
                             .foregroundStyle(MX.text)
 
-                        Picker("INPUT", selection: Binding(
+                        Picker("INPUT ROUTING", selection: Binding(
                             get: {
                                 if case .interfaceInput(let inputIndex) = channel.input {
                                     return inputIndex
                                 }
                                 return -1
                             },
-                            set: { vm.setInput($0) }
+                            set: { vm.setInput(channelId: channel.id, index: $0) }
                         )) {
                             Text("None").tag(-1)
                             ForEach(0..<max(vm.audioEngine.inputChannelCount, 1), id: \.self) {
                                 Text("Input \($0 + 1)").tag($0)
                             }
                         }
-                        .pickerStyle(.menu)
-                        .frame(maxWidth: 500)
+                        .pickerStyle(.segmented)
+                        .frame(maxWidth: 560)
 
                         ParameterRow(title: "GAIN", value: channel.gainDb,
-                                     range: -60...12) { vm.setGain($0) }
+                                     range: -60...12) { vm.setGain(channelId: channel.id, $0) }
                         ParameterRow(title: "PAN", value: channel.pan,
-                                     range: -1...1) { vm.setPan($0) }
+                                     range: -1...1) { vm.setPan(channelId: channel.id, $0) }
 
                         HStack(spacing: 10) {
                             ConsoleButton(title: "MUTE", active: channel.mute, color: MX.red,
-                                          action: vm.toggleMute)
+                                          action: { vm.toggleMute(channelId: channel.id) })
                             ConsoleButton(title: "SOLO", active: channel.solo, color: MX.accent,
-                                          action: vm.toggleSolo)
+                                          action: { vm.toggleSolo(channelId: channel.id) })
+                            ConsoleButton(title: channel.eq.enabled ? "EQ IN" : "EQ OUT",
+                                          active: channel.eq.enabled, color: MX.green,
+                                          action: { vm.toggleEQEnabled() })
                         }
-                        .frame(maxWidth: 500)
+                        .frame(maxWidth: 560)
+
+                        HStack(spacing: 16) {
+                            ForEach(Array(channel.eq.bands.enumerated()), id: \.offset) { bandIndex, band in
+                                VStack(spacing: 2) {
+                                    Text(["LF", "LM", "HM", "HF"][bandIndex])
+                                        .font(.system(size: 10, weight: .black))
+                                        .foregroundStyle(MX.channelColors[bandIndex])
+                                    Text(String(format: "%+.0f dB", band.gainDb))
+                                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                                        .foregroundStyle(MX.text)
+                                    Text(band.freqHz >= 1000
+                                         ? String(format: "%.1fk", band.freqHz / 1000)
+                                         : "\(Int(band.freqHz))")
+                                        .font(.system(size: 8, design: .monospaced))
+                                        .foregroundStyle(MX.secondary)
+                                }
+                            }
+                        }
+                        .padding(10)
+                        .frame(maxWidth: 560)
+                        .background(RoundedRectangle(cornerRadius: 8).fill(MX.panel))
+                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(MX.line))
                     }
                     .padding()
                 }
@@ -655,10 +791,38 @@ private struct ParameterRow: View {
             ), in: range)
             .tint(MX.accent)
         }
-        .frame(maxWidth: 500)
+        .frame(maxWidth: 560)
         .padding(12)
         .background(RoundedRectangle(cornerRadius: 8).fill(MX.panel))
         .overlay(RoundedRectangle(cornerRadius: 8).stroke(MX.line))
+    }
+}
+
+// MARK: - EQ page
+
+private enum EQResponse {
+    /// Approximate combined magnitude response (dB) of the 4-band EQ at a
+    /// given frequency, used only to draw the console curve display.
+    static func decibels(bands: [EQBand], enabled: Bool, frequencyHz: Double) -> Double {
+        guard enabled, !bands.isEmpty else { return 0 }
+        var total = 0.0
+        for (index, band) in bands.enumerated() {
+            let gain = Double(band.gainDb)
+            if gain == 0 { continue }
+            let corner = Double(max(20, band.freqHz))
+            let frequency = max(20.0, frequencyHz)
+            switch index {
+            case 0:  // low shelf
+                total += gain / (1.0 + pow(frequency / corner, 2))
+            case bands.count - 1 where bands.count == 4:  // high shelf
+                total += gain / (1.0 + pow(corner / frequency, 2))
+            default:  // peaking band
+                let width = 1.0 / Double(max(0.1, band.q))
+                let octaves = log2(frequency / corner)
+                total += gain * exp(-(octaves * octaves) / (2 * width * width))
+            }
+        }
+        return min(15, max(-15, total))
     }
 }
 
@@ -667,34 +831,41 @@ private struct EQConsole: View {
 
     var body: some View {
         if let channel = vm.selectedChannel {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 10) {
-                    ForEach(Array(channel.eq.bands.enumerated()), id: \.offset) { index, band in
-                        EQBandCard(
-                            index: index,
-                            band: band,
-                            enabled: channel.eq.enabled,
-                            onGain: { vm.setEQBand(band: index, gainDb: Float($0)) },
-                            onFreq: { vm.setEQFreq(band: index, freqHz: Float($0)) },
-                            onQ: { vm.setEQQ(band: index, q: Float($0)) }
-                        )
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 14) {
+                    EQCurveView(bands: channel.eq.bands, enabled: channel.eq.enabled)
+
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 10) {
+                            ForEach(Array(channel.eq.bands.enumerated()), id: \.offset) { index, band in
+                                EQBandCard(
+                                    index: index,
+                                    band: band,
+                                    enabled: channel.eq.enabled,
+                                    onGain: { vm.setEQBand(band: index, gainDb: Float($0)) },
+                                    onFreq: { vm.setEQFreq(band: index, freqHz: $0) },
+                                    onQ: { vm.setEQQ(band: index, q: Float($0)) }
+                                )
+                            }
+                        }
+                        .padding(.horizontal)
                     }
                 }
-                .padding()
-            }
-            .overlay(alignment: .topTrailing) {
-                Button {
-                    vm.toggleEQEnabled()
-                } label: {
-                    Text(channel.eq.enabled ? "EQ ON" : "EQ BYPASS")
-                        .font(.system(size: 9, weight: .black))
-                        .foregroundStyle(channel.eq.enabled ? MX.green : MX.red)
-                        .padding(.horizontal, 12).padding(.vertical, 8)
-                        .background(Capsule().fill(MX.panel2))
-                        .overlay(Capsule().stroke(channel.eq.enabled ? MX.green : MX.red))
+                .padding(.vertical)
+                .overlay(alignment: .topTrailing) {
+                    Button {
+                        vm.toggleEQEnabled()
+                    } label: {
+                        Text(channel.eq.enabled ? "EQ ON" : "EQ BYPASS")
+                            .font(.system(size: 9, weight: .black))
+                            .foregroundStyle(channel.eq.enabled ? MX.green : MX.red)
+                            .padding(.horizontal, 12).padding(.vertical, 8)
+                            .background(Capsule().fill(MX.panel2))
+                            .overlay(Capsule().stroke(channel.eq.enabled ? MX.green : MX.red))
+                    }
+                    .buttonStyle(.plain)
+                    .padding()
                 }
-                .buttonStyle(.plain)
-                .padding()
             }
         } else {
             Text("Select a channel")
@@ -703,12 +874,96 @@ private struct EQConsole: View {
     }
 }
 
+private struct EQCurveView: View {
+    let bands: [EQBand]
+    let enabled: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("COMBINED RESPONSE")
+                .font(.system(size: 8, weight: .bold))
+                .foregroundStyle(MX.secondary)
+            GeometryReader { geometry in
+                let width = geometry.size.width
+                let height = geometry.size.height
+                let mid = height / 2
+
+                ZStack {
+                    RoundedRectangle(cornerRadius: 8)
+                        .fill(Color.black.opacity(0.55))
+                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(MX.line))
+
+                    // Grid lines
+                    ForEach([100.0, 1_000.0, 10_000.0], id: \.self) { gridHz in
+                        Rectangle()
+                            .fill(MX.dim.opacity(0.35))
+                            .frame(width: 1)
+                            .position(x: width * xPosition(frequencyHz: gridHz), y: mid)
+                    }
+                    Rectangle()
+                        .fill(MX.dim.opacity(0.5))
+                        .frame(height: 1)
+                        .position(x: width / 2, y: mid)
+
+                    // Curve
+                    Path { path in
+                        guard width > 2 else { return }
+                        path.move(to: CGPoint(x: 0, y: mid))
+                        for step in 1...Int(width / 2) {
+                            let x = CGFloat(step) * 2
+                            let fraction = Double(x / width)
+                            let frequencyHz = 20.0 * pow(1000.0, fraction)
+                            let decibels = EQResponse.decibels(bands: bands,
+                                                               enabled: enabled,
+                                                               frequencyHz: frequencyHz)
+                            let y = mid - height / 2 * CGFloat(decibels / 15)
+                            path.addLine(to: CGPoint(x: x, y: y))
+                        }
+                    }
+                    .stroke(MX.accent, style: StrokeStyle(lineWidth: 2, lineCap: .round))
+
+                    // Corner frequency markers
+                    ForEach(Array(bands.enumerated()), id: \.offset) { index, band in
+                        Circle()
+                            .fill(MX.channelColors[index])
+                            .frame(width: 6, height: 6)
+                            .position(x: width * xPosition(frequencyHz: Double(band.freqHz)),
+                                       y: mid - height / 2 * CGFloat(Double(band.gainDb) / 15))
+                    }
+                }
+            }
+            .frame(height: 150)
+
+            HStack {
+                ForEach(["20", "100", "1k", "10k", "20k"], id: \.self) { label in
+                    Text(label)
+                        .font(.system(size: 7, weight: .bold, design: .monospaced))
+                        .foregroundStyle(MX.dim)
+                    Spacer()
+                }
+                Text("+15 dB")
+                    .font(.system(size: 7, weight: .bold))
+                    .foregroundStyle(MX.dim)
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity)
+        .background(RoundedRectangle(cornerRadius: 10).fill(MX.panel))
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(MX.line))
+    }
+
+    private func xPosition(frequencyHz: Double) -> CGFloat {
+        let clamped = min(20_000.0, max(20.0, frequencyHz))
+        return CGFloat(log2(clamped / 20.0) / log2(1_000.0))
+    }
+}
+
 private struct EQBandCard: View {
     let index: Int
     let band: EQBand
     let enabled: Bool
     let onGain: (Double) -> Void
-    let onFreq: (Double) -> Void
+    let onFreq: (Float) -> Void
     let onQ: (Double) -> Void
 
     private let labels = ["LF", "LM", "HM", "HF"]
@@ -725,143 +980,239 @@ private struct EQBandCard: View {
 
             ParameterRow(title: "GAIN", value: Double(band.gainDb),
                          range: -15...15) { onGain($0) }
-            ParameterRow(title: "FREQ", value: Double(band.freqHz),
-                         range: 20...20000) { onFreq($0) }
+
+            LogFrequencyRow(frequencyHz: band.freqHz, onChange: onFreq)
+
             ParameterRow(title: "Q", value: Double(band.q),
                          range: 0.1...10) { onQ($0) }
         }
         .opacity(enabled ? 1 : 0.45)
         .padding(14)
-        .frame(width: 220)
+        .frame(width: 230)
         .background(RoundedRectangle(cornerRadius: 10).fill(MX.panel))
         .overlay(RoundedRectangle(cornerRadius: 10).stroke(MX.line))
     }
 }
 
+private struct LogFrequencyRow: View {
+    let frequencyHz: Float
+    let onChange: (Float) -> Void
+
+    private var normalized: Double {
+        log2(max(20, Double(frequencyHz)) / 20.0) / log2(1_000.0)
+    }
+
+    private var label: String {
+        let frequency = max(20, frequencyHz)
+        if frequency >= 1_000 {
+            return String(format: "%.1f kHz", frequency / 1_000)
+        }
+        return "\(Int(frequency)) Hz"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack {
+                Text("FREQ")
+                    .font(.system(size: 10, weight: .black))
+                    .foregroundStyle(MX.secondary)
+                Spacer()
+                Text(label)
+                    .font(.system(size: 12, weight: .bold, design: .monospaced))
+                    .foregroundStyle(MX.accent)
+            }
+            Slider(value: Binding(
+                get: { normalized },
+                set: { onChange(Float(20.0 * pow(1_000.0, $0))) }
+            ), in: 0...1)
+            .tint(MX.accent)
+        }
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: 8).fill(MX.panel2))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(MX.line))
+    }
+}
+
+// MARK: - Scene page
+
 private struct SceneConsole: View {
-    @State private var activeScene: Int?
+    @ObservedObject var vm: MixerViewModel
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("SCENES")
-                .font(.system(size: 12, weight: .black))
-                .tracking(2)
-                .foregroundStyle(MX.secondary)
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 4),
-                      spacing: 10) {
-                ForEach(1...8, id: \.self) { scene in
-                    Button {
-                        activeScene = scene
-                    } label: {
-                        VStack(spacing: 3) {
-                            Text(String(format: "%02d", scene))
-                                .font(.system(size: 22, weight: .black, design: .monospaced))
-                            Text("SCENE")
-                                .font(.system(size: 8, weight: .bold))
+            HStack {
+                Text("SCENE MEMORY")
+                    .font(.system(size: 12, weight: .black))
+                    .tracking(2)
+                    .foregroundStyle(MX.secondary)
+                Spacer()
+                Text("TAP CARD TO RECALL • STORE SAVES THE CURRENT CONSOLE")
+                    .font(.system(size: 8, weight: .bold, design: .monospaced))
+                    .foregroundStyle(MX.dim)
+            }
+
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: 4),
+                      spacing: 12) {
+                ForEach(1...8, id: \.self) { slot in
+                    let filled = vm.sceneFilled(slot)
+                    let isActive = vm.activeScene == slot
+
+                    VStack(spacing: 8) {
+                        Button {
+                            vm.recallScene(slot)
+                        } label: {
+                            VStack(spacing: 3) {
+                                Text(String(format: "%02d", slot))
+                                    .font(.system(size: 26, weight: .black, design: .monospaced))
+                                    .foregroundStyle(isActive ? .black : filled ? MX.text : MX.dim)
+                                Text(filled ? "SCENE" : "EMPTY")
+                                    .font(.system(size: 8, weight: .bold))
+                                    .foregroundStyle(isActive ? .black.opacity(0.7) : MX.dim)
+                            }
+                            .frame(maxWidth: .infinity, minHeight: 84)
+                            .background(
+                                RoundedRectangle(cornerRadius: 8)
+                                    .fill(isActive ? MX.accent : MX.panel2)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8)
+                                    .stroke(isActive ? MX.accent : (filled ? MX.green.opacity(0.6) : MX.line))
+                            )
                         }
-                        .foregroundStyle(activeScene == scene ? .black : MX.secondary)
-                        .frame(maxWidth: .infinity, minHeight: 74)
-                        .background(RoundedRectangle(cornerRadius: 8)
-                            .fill(activeScene == scene ? MX.accent : MX.panel2))
-                        .overlay(RoundedRectangle(cornerRadius: 8)
-                            .stroke(activeScene == scene ? MX.accent : MX.line))
+                        .buttonStyle(.plain)
+                        .disabled(!filled)
+
+                        Button {
+                            vm.storeScene(slot)
+                        } label: {
+                            Text("STORE")
+                                .font(.system(size: 8, weight: .black))
+                                .foregroundStyle(.black)
+                                .frame(maxWidth: .infinity, minHeight: 24)
+                                .background(RoundedRectangle(cornerRadius: 4).fill(MX.raised))
+                                .overlay(RoundedRectangle(cornerRadius: 4).stroke(MX.line))
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
                 }
             }
             Spacer()
         }
-        .padding(18)
+        .padding(16)
         .background(MX.background)
     }
 }
 
+// MARK: - Settings sheet
+
 private struct SettingsView: View {
     @ObservedObject var vm: MixerViewModel
     @Environment(\.dismiss) private var dismiss
-    @State private var showShareSheet = false
-    @State private var showCrashLog = false
+    @State private var crashLog = ""
 
     var body: some View {
-        NavigationStack {
-            List {
-                Section("AUDIO") {
-                    LabeledContent("Sample rate",
-                                   value: vm.audioEngine.sampleRate > 0
-                                   ? String(format: "%.0f Hz", vm.audioEngine.sampleRate)
-                                   : "Not started")
-                    LabeledContent("Buffer",
-                                   value: vm.audioEngine.bufferFrames > 0
-                                   ? "\(vm.audioEngine.bufferFrames) frames"
-                                   : "Not started")
-                    Picker("Buffer target",
-                           selection: Binding(
-                            get: { vm.audioEngine.preferredBufferFrames },
-                            set: { frames in
-                                Task { await vm.setBufferFrames(frames) }
-                            }
-                           )) {
-                        ForEach([32, 64, 128, 256, 512, 1024], id: \.self) { frames in
-                            Text("\(frames) frames").tag(frames)
+        VStack(alignment: .leading, spacing: 18) {
+            HStack {
+                Text("SYSTEM")
+                    .font(.system(size: 16, weight: .black, design: .rounded))
+                    .foregroundStyle(MX.text)
+                Spacer()
+                Button {
+                    dismiss()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(MX.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+
+            VStack(alignment: .leading, spacing: 10) {
+                Text("SESSION")
+                    .font(.system(size: 9, weight: .black))
+                    .foregroundStyle(MX.secondary)
+                HStack(spacing: 22) {
+                    Metric(title: "SR", value: vm.audioEngine.sampleRate > 0
+                           ? String(format: "%.0f", vm.audioEngine.sampleRate) : "—")
+                    Metric(title: "BUF", value: vm.audioEngine.bufferFrames > 0
+                           ? "\(vm.audioEngine.bufferFrames)" : "—")
+                    Metric(title: "LAT", value: vm.audioEngine.ioLatencyMilliseconds > 0
+                           ? String(format: "%.1fms", vm.audioEngine.ioLatencyMilliseconds) : "—")
+                    Metric(title: "IN", value: vm.audioEngine.inputChannelCount > 0
+                           ? "\(vm.audioEngine.inputChannelCount)" : "—")
+                }
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: 10).fill(MX.panel))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(MX.line))
+
+            VStack(alignment: .leading, spacing: 10) {
+                Text("I/O BUFFER (FRAMES)")
+                    .font(.system(size: 9, weight: .black))
+                    .foregroundStyle(MX.secondary)
+                HStack(spacing: 6) {
+                    ForEach(AudioEngineController.supportedBufferFrames, id: \.self) { frames in
+                        Button {
+                            Task { await vm.setBufferFrames(frames) }
+                        } label: {
+                            Text("\(frames)")
+                                .font(.system(size: 11, weight: .black, design: .monospaced))
+                                .foregroundStyle(
+                                    vm.audioEngine.preferredBufferFrames == frames ? .black : MX.secondary)
+                                .padding(.horizontal, 14).padding(.vertical, 8)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 6)
+                                        .fill(vm.audioEngine.preferredBufferFrames == frames
+                                              ? MX.accent : MX.panel)
+                                )
+                                .overlay(RoundedRectangle(cornerRadius: 6).stroke(MX.line))
                         }
-                    }
-                    LabeledContent("Input channels",
-                                   value: "\(vm.audioEngine.inputChannelCount)")
-                }
-                Section("DSP") {
-                    Text("Native AVAudioEngine EQ and mixer")
-                    Text("Optimized for iPad mini 5")
-                }
-                Section("DIAGNOSTICS") {
-                    Button("Share crash log") {
-                        showShareSheet = true
-                    }
-                    Button("View crash log") {
-                        showCrashLog = true
+                        .buttonStyle(.plain)
                     }
                 }
             }
-            .navigationTitle("Settings")
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: 10).fill(MX.panel))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(MX.line))
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("DIAGNOSTIC LOG")
+                        .font(.system(size: 9, weight: .black))
+                        .foregroundStyle(MX.secondary)
+                    Spacer()
+                    Button {
+                        crashLog = CrashReporter.contents()
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(MX.secondary)
+                    }
+                    .buttonStyle(.plain)
                 }
-            }
-        }
-        .preferredColorScheme(.dark)
-        .sheet(isPresented: $showShareSheet) {
-            ShareSheet(items: [CrashReporter.fileURL])
-        }
-        .sheet(isPresented: $showCrashLog) {
-            NavigationStack {
                 ScrollView {
-                    Text(CrashReporter.contents())
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(MX.text)
+                    Text(crashLog.isEmpty ? CrashReporter.contents() : crashLog)
+                        .font(.system(size: 9, design: .monospaced))
+                        .foregroundStyle(MX.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding()
                 }
-                .background(MX.background)
-                .navigationTitle("Crash Log")
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button("Done") { showCrashLog = false }
-                    }
-                }
+                .frame(height: 160)
+                .padding(8)
+                .background(RoundedRectangle(cornerRadius: 8).fill(Color.black.opacity(0.5)))
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(MX.line))
             }
-            .preferredColorScheme(.dark)
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: 10).fill(MX.panel))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(MX.line))
+
+            Spacer()
         }
+        .padding(20)
+        .background(MX.background.ignoresSafeArea())
+        .preferredColorScheme(.dark)
+        .onAppear { crashLog = CrashReporter.contents() }
     }
-}
-
-private struct ShareSheet: UIViewControllerRepresentable {
-    let items: [Any]
-
-    func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: items, applicationActivities: nil)
-    }
-
-    func updateUIViewController(_ uiViewController: UIActivityViewController,
-                                context: Context) {}
 }

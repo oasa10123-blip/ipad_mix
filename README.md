@@ -6,23 +6,33 @@ low-latency in-device DSP.
 
 ## Status
 
-Phase one includes a minimal AVAudioEngine passthrough with per-channel input
-selection, gain, pan, mute, a configurable 32–1024 frame I/O buffer, and live session
-metrics. Audio processing uses a preallocated C11-atomic ring buffer and
-lock-free channel controls; actual device timing may differ from the requested
-48 kHz setting and the actual buffer are reported in the app.
+Phase one ships a working digital mixer core on iPadOS 18: hardware input is
+captured through an AVAudioEngine input tap into a preallocated C11-atomic
+ring buffer, and the stereo mix bus is rendered by an `AVAudioSourceNode`
+driven by the lock-free C mixer. Each console lane performs real per-channel
+input routing, gain, pan, mute, solo, and a 4-band parametric EQ inside the
+render path, with live peak metering and a master-bus soft limiter. Actual
+device timing may differ from the requested 48 kHz setting; the real sample
+rate and buffer size are shown in the app header.
 
 ## Core features
 
-- Multi-channel input and output routing
-- Channel gain, mute, solo, pan, and effects sends
-- Parametric EQ and dynamics-ready DSP model
+- Per-channel input routing from any hardware input of the active route
+- Channel gain (trim + fader), mute, solo, and pan in the realtime path
+- 4-band parametric EQ (low shelf, 2 peaking bands, high shelf) per channel
+- Lock-free SPSC ring buffer with click-free parameter ramping
+- Live per-channel and master-bus L/R peak metering
+- Master-bus soft limiter preventing hard clipping at the converter
+- Configurable 32–1024 frame I/O buffer with live session metrics
+- 8-slot scene memory (store/recall full console state)
+- USB-C and Lightning audio interface routes via AVAudioSession
+
+## Planned (not yet implemented)
+
 - Core MIDI and Network MIDI control
-- WebSocket keyboard/control bridge
-- LAN HTTP/WebSocket remote control
-- AUv3 insert and harmonizer support
-- iPad USB-C and Lightning audio interface discovery
-- Scene recall and automation-ready state
+- WebSocket keyboard/control bridge and LAN remote control
+- AUv3 insert effects
+- Persistent scene storage across app launches
 
 ## Project layout
 

@@ -350,6 +350,20 @@ float mx_audio_processor_get_peak(MXAudioProcessor *p, uint32_t lane)
                                     0.0f, memory_order_acq_rel);
 }
 
+/* ── Master-bus soft clipper (render thread only) ──────────────────────────
+ * Linear below ±0.9, asymptotically approaches ±1.0 above it.  Keeps summed
+ * channel mixes from hard-clipping at the DAC while leaving unity-gain
+ * passthrough bit-exact. */
+static inline float mx_soft_clip(float x)
+{
+    const float threshold = 0.9f;
+    const float range     = 1.0f - threshold;
+    if (x >= -threshold && x <= threshold) return x;
+    float sign  = (x < 0.0f) ? -1.0f : 1.0f;
+    float over  = fabsf(x) - threshold;
+    return sign * (threshold + range * tanhf(over / range));
+}
+
 /* ── Render ─────────────────────────────────────────────────────────────── */
 
 void mx_audio_processor_render(MXAudioProcessor *p,
@@ -450,7 +464,7 @@ void mx_audio_processor_render(MXAudioProcessor *p,
             float abs_s = fabsf(sample);
             if (abs_s > local_peak) local_peak = abs_s;
 
-            /* Constant-power pan  (linear approximation, cheap and accurate) */
+            /* Linear pan law (centre = full amplitude on both sides) */
             float pan = ch->current_pan;
             if (pan > 1.0f)  pan =  1.0f;
             if (pan < -1.0f) pan = -1.0f;
@@ -467,6 +481,13 @@ void mx_audio_processor_render(MXAudioProcessor *p,
                 break;
             }
         }
+    }
+
+    /* Master bus: soft-clip the summed mix so multi-channel summing with
+     * positive gain cannot hard-clip at the converter. */
+    for (uint32_t f = 0; f < frame_count; f++) {
+        output_left[f]  = mx_soft_clip(output_left[f]);
+        output_right[f] = mx_soft_clip(output_right[f]);
     }
 
     atomic_fetch_add_explicit(&p->read_frame, readable, memory_order_release);

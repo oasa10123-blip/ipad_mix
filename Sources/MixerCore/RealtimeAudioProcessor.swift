@@ -26,6 +26,14 @@ public extension EQBand {
 }
 
 // MARK: - RealtimeAudioProcessor
+/// Thin Swift wrapper over the lock-free C mixer core.
+///
+/// Threading contract:
+///  • `beginInputWrite` / `writeInputChannel` / `commitInputWrite` (or
+///    `appendInput`) run on the AVAudioEngine input tap thread.
+///  • `render` runs on the AVAudioSourceNode render thread.
+///  • `setChannel`, `setEQBand`, `setEQEnabled`, `getPeak` run on the app's
+///    main thread.  All cross-thread exchange is lock-free and atomic.
 public final class RealtimeAudioProcessor: @unchecked Sendable {
     private let handle: OpaquePointer
     public let sampleRate: Float
@@ -44,6 +52,34 @@ public final class RealtimeAudioProcessor: @unchecked Sendable {
     deinit { mx_audio_processor_destroy(handle) }
 
     // MARK: Input write (called from tap thread)
+
+    /// Begin a batched write of `frameCount` frames.  Returns false when the
+    /// ring cannot accept the batch without overwriting unread audio.
+    @discardableResult
+    public func beginInputWrite(frameCount: Int) -> Bool {
+        frameCount > 0
+            && mx_audio_processor_begin_input_write(handle, UInt32(frameCount))
+    }
+
+    /// Write one hardware input channel of the current batch.
+    public func writeInputChannel(channel: Int,
+                                  samples: UnsafePointer<Float>,
+                                  frameCount: Int) {
+        guard channel >= 0 && channel < 32, frameCount > 0 else { return }
+        mx_audio_processor_write_input_channel(
+            handle,
+            UInt32(channel),
+            samples,
+            UInt32(frameCount)
+        )
+    }
+
+    /// Commit the batched write and publish the frames to the render thread.
+    public func commitInputWrite(frameCount: Int) {
+        mx_audio_processor_commit_input_write(handle, UInt32(frameCount))
+    }
+
+    /// Convenience whole-batch write used by unit tests.
     public func appendInput(
         channelData: UnsafePointer<UnsafeMutablePointer<Float>>,
         channelCount: Int,
