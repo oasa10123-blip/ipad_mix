@@ -59,7 +59,7 @@ final class MixerViewModel: ObservableObject {
 
     func setGain(_ value: Double) {
         guard let id = selectedChannelId else { return }
-        setGain(channelId: id, value: value)
+        setGain(channelId: id, value)
     }
 
     func setPan(channelId: UUID, _ value: Double) {
@@ -69,7 +69,7 @@ final class MixerViewModel: ObservableObject {
 
     func setPan(_ value: Double) {
         guard let id = selectedChannelId else { return }
-        setPan(channelId: id, value: value)
+        setPan(channelId: id, value)
     }
 
     func toggleMute(channelId: UUID) {
@@ -158,7 +158,7 @@ final class MixerViewModel: ObservableObject {
         activeScene = slot
     }
 
-    var sceneFilled: (Int) -> Bool { { scenes[$0] != nil } }
+    var sceneFilled: (Int) -> Bool { { [self] in scenes[$0] != nil } }
 
     // ── Engine control ──────────────────────────────────────────────────────
     func toggleAudioEngine() async { await audioEngine.toggle() }
