@@ -34,6 +34,7 @@ private enum MixerTab: String, CaseIterable {
     case faders = "FADERS"
     case channel = "CHANNEL"
     case eq = "EQ"
+    case gate = "GATE"
     case scenes = "SCENES"
 }
 
@@ -56,6 +57,8 @@ struct MixerConsoleView: View {
                         ChannelConsole(vm: vm)
                     case .eq:
                         EQConsole(vm: vm)
+                    case .gate:
+                        GateConsole(vm: vm)
                     case .scenes:
                         SceneConsole(vm: vm)
                     }
@@ -265,7 +268,8 @@ private struct FaderConsole: View {
                         peak: vm.peakLevel(for: index),
                         inputCount: vm.audioEngine.inputChannelCount,
                         onSelect: { vm.selectedChannelId = channel.id },
-                        onGain: { vm.setGain(channelId: channel.id, $0) },
+                        onInputGain: { vm.setInputGain(channelId: channel.id, $0) },
+                        onFader: { vm.setFader(channelId: channel.id, $0) },
                         onPan: { vm.setPan(channelId: channel.id, $0) },
                         onMute: { vm.toggleMute(channelId: channel.id) },
                         onSolo: { vm.toggleSolo(channelId: channel.id) },
@@ -293,7 +297,8 @@ private struct ChannelStrip: View {
     let peak: Float
     let inputCount: Int
     let onSelect: () -> Void
-    let onGain: (Double) -> Void
+    let onInputGain: (Double) -> Void
+    let onFader: (Double) -> Void
     let onPan: (Double) -> Void
     let onMute: () -> Void
     let onSolo: () -> Void
@@ -342,17 +347,17 @@ private struct ChannelStrip: View {
             }
 
             // Trim knob
-            TrimKnob(value: channel.gainDb, color: color, onChange: onGain)
+            TrimKnob(value: channel.inputGainDb, color: color, onChange: onInputGain)
 
             HStack(alignment: .bottom, spacing: 5) {
                 VUMeter(level: peak)
                     .frame(width: 16)
-                VerticalFader(value: channel.gainDb, color: color, onChange: onGain)
+                VerticalFader(value: channel.faderDb, color: color, onChange: onFader)
                     .frame(width: 40)
             }
             .frame(height: 214)
 
-            Text(MX.dBLabel(channel.gainDb) + " dB")
+            Text(MX.dBLabel(channel.faderDb) + " dB")
                 .font(.system(size: 8, weight: .bold, design: .monospaced))
                 .foregroundStyle(MX.text)
                 .padding(.vertical, 3)
@@ -721,8 +726,14 @@ private struct ChannelConsole: View {
                         .pickerStyle(.segmented)
                         .frame(maxWidth: 560)
 
-                        ParameterRow(title: "GAIN", value: channel.gainDb,
-                                     range: -60...12) { vm.setGain(channelId: channel.id, $0) }
+                        ParameterRow(title: "INPUT TRIM", value: channel.inputGainDb,
+                                     range: -60...24) {
+                            vm.setInputGain(channelId: channel.id, $0)
+                        }
+                        ParameterRow(title: "POST FADER", value: channel.faderDb,
+                                     range: -60...12) {
+                            vm.setFader(channelId: channel.id, $0)
+                        }
                         ParameterRow(title: "PAN", value: channel.pan,
                                      range: -1...1) { vm.setPan(channelId: channel.id, $0) }
 
@@ -1029,6 +1040,112 @@ private struct LogFrequencyRow: View {
         }
         .padding(12)
         .background(RoundedRectangle(cornerRadius: 8).fill(MX.panel2))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(MX.line))
+    }
+}
+
+// MARK: - Gate page
+
+private struct GateConsole: View {
+    @ObservedObject var vm: MixerViewModel
+
+    var body: some View {
+        if let channel = vm.selectedChannel {
+            let gate = channel.gate
+            ScrollView {
+                VStack(spacing: 16) {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(channel.name)
+                                .font(.system(size: 18, weight: .bold))
+                                .foregroundStyle(MX.text)
+                            Text("EXPANSION / NOISE GATE")
+                                .font(.system(size: 8, weight: .black))
+                                .tracking(1.5)
+                                .foregroundStyle(MX.secondary)
+                        }
+                        Spacer()
+                        ConsoleButton(
+                            title: gate.enabled ? "GATE ON" : "GATE OFF",
+                            active: gate.enabled,
+                            color: MX.green
+                        ) {
+                            var updated = gate
+                            updated.enabled.toggle()
+                            vm.setGate(updated)
+                        }
+                        .frame(width: 110)
+                    }
+
+                    GateParameterRow(title: "THRESHOLD", value: gate.thresholdDb,
+                                     range: -80...0, unit: "dB") {
+                        var updated = gate
+                        updated.thresholdDb = $0
+                        vm.setGate(updated)
+                    }
+                    GateParameterRow(title: "ATTACK", value: gate.attackMilliseconds,
+                                     range: 0.1...100, unit: "ms") {
+                        var updated = gate
+                        updated.attackMilliseconds = $0
+                        vm.setGate(updated)
+                    }
+                    GateParameterRow(title: "HOLD", value: gate.holdMilliseconds,
+                                     range: 0...1000, unit: "ms") {
+                        var updated = gate
+                        updated.holdMilliseconds = $0
+                        vm.setGate(updated)
+                    }
+                    GateParameterRow(title: "RELEASE", value: gate.releaseMilliseconds,
+                                     range: 10...3000, unit: "ms") {
+                        var updated = gate
+                        updated.releaseMilliseconds = $0
+                        vm.setGate(updated)
+                    }
+                    GateParameterRow(title: "RANGE", value: gate.rangeDb,
+                                     range: -80...0, unit: "dB") {
+                        var updated = gate
+                        updated.rangeDb = $0
+                        vm.setGate(updated)
+                    }
+                }
+                .padding(18)
+                .frame(maxWidth: 620)
+            }
+            .frame(maxWidth: .infinity)
+            .background(MX.background)
+        } else {
+            Text("Select a channel")
+                .foregroundStyle(MX.secondary)
+        }
+    }
+}
+
+private struct GateParameterRow: View {
+    let title: String
+    let value: Double
+    let range: ClosedRange<Double>
+    let unit: String
+    let onChange: (Double) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack {
+                Text(title)
+                    .font(.system(size: 10, weight: .black))
+                    .foregroundStyle(MX.secondary)
+                Spacer()
+                Text(String(format: "%.1f %@", value, unit))
+                    .font(.system(size: 12, weight: .bold, design: .monospaced))
+                    .foregroundStyle(MX.accent)
+            }
+            Slider(value: Binding(
+                get: { value },
+                set: { onChange($0) }
+            ), in: range)
+            .tint(MX.accent)
+        }
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: 8).fill(MX.panel))
         .overlay(RoundedRectangle(cornerRadius: 8).stroke(MX.line))
     }
 }

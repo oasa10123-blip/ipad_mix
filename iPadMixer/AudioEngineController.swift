@@ -1,4 +1,5 @@
 import AVFoundation
+import AudioToolbox
 import Combine
 import MixerCore
 import os.log
@@ -22,6 +23,9 @@ final class AudioEngineController: ObservableObject {
     private var engine = AVAudioEngine()
     private var inputNode: AVAudioInputNode?
     private var channelEQs: [AVAudioUnitEQ] = []
+    private var inputGainMixers: [AVAudioMixerNode] = []
+    private var channelGates: [AVAudioUnitEffect] = []
+    private var faderMixers: [AVAudioMixerNode] = []
     private var channelMixers: [AVAudioMixerNode] = []
     private var routeObserver: NSObjectProtocol?
     private var interruptionObserver: NSObjectProtocol?
@@ -185,8 +189,12 @@ final class AudioEngineController: ObservableObject {
         updateChannelBank()
 
         channelEQs.removeAll(keepingCapacity: true)
+        inputGainMixers.removeAll(keepingCapacity: true)
+        channelGates.removeAll(keepingCapacity: true)
+        faderMixers.removeAll(keepingCapacity: true)
         channelMixers.removeAll(keepingCapacity: true)
         for _ in 0..<activeChannelCount {
+            let inputGainMixer = AVAudioMixerNode()
             let eq = AVAudioUnitEQ(numberOfBands: 4)
             for (index, band) in eq.bands.enumerated() {
                 band.filterType = index == 0
@@ -196,14 +204,22 @@ final class AudioEngineController: ObservableObject {
                 band.bandwidth = 10
                 band.gain = 0
             }
-            let mixer = AVAudioMixerNode()
+            let gate = makeGate()
+            let faderMixer = AVAudioMixerNode()
+            engine.attach(inputGainMixer)
             engine.attach(eq)
-            engine.attach(mixer)
-            engine.connect(input, to: eq, format: inputFormat)
-            engine.connect(eq, to: mixer, format: inputFormat)
-            engine.connect(mixer, to: engine.mainMixerNode, format: inputFormat)
+            engine.attach(gate)
+            engine.attach(faderMixer)
+            engine.connect(input, to: inputGainMixer, format: inputFormat)
+            engine.connect(inputGainMixer, to: eq, format: inputFormat)
+            engine.connect(eq, to: gate, format: inputFormat)
+            engine.connect(gate, to: faderMixer, format: inputFormat)
+            engine.connect(faderMixer, to: engine.mainMixerNode, format: inputFormat)
+            inputGainMixers.append(inputGainMixer)
             channelEQs.append(eq)
-            channelMixers.append(mixer)
+            channelGates.append(gate)
+            faderMixers.append(faderMixer)
+            channelMixers.append(faderMixer)
         }
 
         engine.mainMixerNode.outputVolume = masterMuted ? 0 : Float(masterGain)
@@ -225,10 +241,13 @@ final class AudioEngineController: ObservableObject {
             }
             let channel = channels[lane]
             let audible = !channel.mute && (!soloActive || channel.solo)
-            channelMixers[lane].outputVolume = audible
-                ? Float(AudioGain.linear(fromDecibels: channel.gainDb))
+            inputGainMixers[lane].outputVolume = Float(
+                AudioGain.linear(fromDecibels: channel.inputGainDb)
+            )
+            faderMixers[lane].outputVolume = audible
+                ? Float(AudioGain.linear(fromDecibels: channel.faderDb))
                 : 0
-            channelMixers[lane].pan = Float(channel.pan)
+            faderMixers[lane].pan = Float(channel.pan)
 
             let eq = channelEQs[lane]
             for (index, band) in channel.eq.bands.enumerated() {
@@ -238,8 +257,33 @@ final class AudioEngineController: ObservableObject {
                 eq.bands[index].gain = band.gainDb
                 eq.bands[index].bypass = !channel.eq.enabled
             }
+            applyGate(channel.gate, to: channelGates[lane])
         }
 
+    }
+
+    private func makeGate() -> AVAudioUnitEffect {
+        var description = AudioComponentDescription()
+        description.componentType = kAudioUnitType_DynamicsProcessor
+        description.componentSubType = kAudioUnitSubType_AUiDynamicsProcessor
+        description.componentManufacturer = kAudioUnitManufacturer_Apple
+        return AVAudioUnitEffect(audioComponentDescription: description)
+    }
+
+    private func applyGate(_ gate: ChannelGate, to unit: AVAudioUnitEffect) {
+        unit.auAudioUnit.shouldBypassEffect = !gate.enabled
+        let parameters = unit.auAudioUnit.parameterTree
+        parameters?.parameter(withAddress: 0)?.value = Float(gate.thresholdDb)
+        parameters?.parameter(withAddress: 1)?.value = 0
+        parameters?.parameter(withAddress: 2)?.value = Float(
+            max(1, min(40, 1 + abs(gate.rangeDb) * 0.65))
+        )
+        parameters?.parameter(withAddress: 3)?.value = Float(gate.thresholdDb)
+        parameters?.parameter(withAddress: 4)?.value = Float(gate.attackMilliseconds / 1_000)
+        parameters?.parameter(withAddress: 5)?.value = Float(
+            max(gate.releaseMilliseconds, gate.holdMilliseconds * 2) / 1_000
+        )
+        parameters?.parameter(withAddress: 6)?.value = 0
     }
 
     private func updateChannelBank() {
@@ -357,10 +401,13 @@ final class AudioEngineController: ObservableObject {
 
     private func tearDown(deactivateSession: Bool) {
         engine.stop()
-        for node in channelEQs + channelMixers {
+        for node in inputGainMixers + channelEQs + channelGates + faderMixers {
             engine.detach(node)
         }
         channelEQs.removeAll()
+        inputGainMixers.removeAll()
+        channelGates.removeAll()
+        faderMixers.removeAll()
         channelMixers.removeAll()
         inputNode = nil
         engine = AVAudioEngine()

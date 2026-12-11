@@ -251,10 +251,10 @@ struct MixerStateTests {
         let id    = mixer.channels[0].id
         mixer.apply(ControlChange(source: .midi, channelId: id,
                                   parameter: .gainDb, value: 30))
-        #expect(mixer.channels[0].gainDb == 12)
+        #expect(mixer.channels[0].faderDb == 12)
         mixer.apply(ControlChange(source: .midi, channelId: id,
                                   parameter: .gainDb, value: -100))
-        #expect(mixer.channels[0].gainDb == -60)
+        #expect(mixer.channels[0].faderDb == -60)
     }
 
     @Test("Solo state tracked and anySoloed reflects it")
@@ -291,6 +291,39 @@ struct MixerStateTests {
         mixer.setEQBand(channelId: id, band: 0,
                         eq: EQBand(gainDb: 0, freqHz: 80, q: 20))
         #expect(mixer.channels[0].eq.bands[0].q == 10)
+    }
+
+    @Test("Input trim and post fader are independent")
+    @MainActor
+    func separateGainStages() {
+        let mixer = MixerState(channelCount: 1)
+        let id = mixer.channels[0].id
+        mixer.apply(ControlChange(source: .touch, channelId: id,
+                                  parameter: .inputGainDb, value: 12))
+        mixer.apply(ControlChange(source: .touch, channelId: id,
+                                  parameter: .faderDb, value: -12))
+        #expect(mixer.channels[0].inputGainDb == 12)
+        #expect(mixer.channels[0].faderDb == -12)
+    }
+
+    @Test("Gate parameters are clamped")
+    @MainActor
+    func gateClamp() {
+        let mixer = MixerState(channelCount: 1)
+        let id = mixer.channels[0].id
+        mixer.setGate(channelId: id, gate: ChannelGate(
+            enabled: true,
+            thresholdDb: 20,
+            attackMilliseconds: 0,
+            holdMilliseconds: 2000,
+            releaseMilliseconds: 1,
+            rangeDb: -100
+        ))
+        #expect(mixer.channels[0].gate.thresholdDb == 0)
+        #expect(mixer.channels[0].gate.attackMilliseconds == 0.1)
+        #expect(mixer.channels[0].gate.holdMilliseconds == 1000)
+        #expect(mixer.channels[0].gate.releaseMilliseconds == 10)
+        #expect(mixer.channels[0].gate.rangeDb == -80)
     }
 
     @Test("Input routing persists")

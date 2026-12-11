@@ -66,7 +66,7 @@ final class MixerViewModel: ObservableObject {
     // ── Channel parameter setters ──────────────────────────────────────────
     func setGain(channelId: UUID, _ value: Double) {
         mixer.apply(ControlChange(source: .touch, channelId: channelId,
-                                  parameter: .gainDb, value: value))
+                                  parameter: .faderDb, value: value))
     }
 
     func setGain(_ value: Double) {
@@ -77,6 +77,16 @@ final class MixerViewModel: ObservableObject {
     func setPan(channelId: UUID, _ value: Double) {
         mixer.apply(ControlChange(source: .touch, channelId: channelId,
                                   parameter: .pan, value: value))
+    }
+
+    func setInputGain(channelId: UUID, _ value: Double) {
+        mixer.apply(ControlChange(source: .touch, channelId: channelId,
+                                  parameter: .inputGainDb, value: value))
+    }
+
+    func setFader(channelId: UUID, _ value: Double) {
+        mixer.apply(ControlChange(source: .touch, channelId: channelId,
+                                  parameter: .faderDb, value: value))
     }
 
     func setPan(_ value: Double) {
@@ -147,6 +157,11 @@ final class MixerViewModel: ObservableObject {
         guard let id = selectedChannelId,
               let ch = selectedChannel else { return }
         mixer.setEQEnabled(channelId: id, enabled: !ch.eq.enabled)
+    }
+
+    func setGate(_ gate: ChannelGate) {
+        guard let id = selectedChannelId else { return }
+        mixer.setGate(channelId: id, gate: gate)
     }
 
     // ── Scene memory ───────────────────────────────────────────────────────
