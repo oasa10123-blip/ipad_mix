@@ -21,7 +21,6 @@ final class AudioEngineController: ObservableObject {
     private var lifecycle = AudioEngineLifecycle()
     private var engine = AVAudioEngine()
     private var inputNode: AVAudioInputNode?
-    private var channelEQ: AVAudioUnitEQ?
     private var routeObserver: NSObjectProtocol?
     private var interruptionObserver: NSObjectProtocol?
     private var meterTimer: Timer?
@@ -178,24 +177,8 @@ final class AudioEngineController: ObservableObject {
         inputNode = input
         inputChannelCount = min(Int(inputFormat.channelCount), 32)
 
-        let eq = AVAudioUnitEQ(numberOfBands: 4)
-        for (index, band) in eq.bands.enumerated() {
-            band.filterType = index == 0
-                ? .lowShelf
-                : index == 3 ? .highShelf : .parametric
-            band.frequency = [80, 250, 2500, 10000][index]
-            band.bandwidth = index == 0 || index == 3 ? 0.7 : 1
-            band.gain = 0
-        }
-        channelEQ = eq
-        engine.attach(eq)
-        engine.connect(input, to: eq, format: inputFormat)
-        engine.connect(eq, to: engine.mainMixerNode, format: inputFormat)
+        engine.connect(input, to: engine.mainMixerNode, format: inputFormat)
         engine.mainMixerNode.outputVolume = masterMuted ? 0 : Float(masterGain)
-        input.installTap(onBus: 0, bufferSize: 512, format: inputFormat) {
-            [weak self] buffer, _ in
-            self?.updateMeter(buffer)
-        }
         applyChannels(latestChannels)
         CrashReporter.log("audio graph ready")
         engine.prepare()
@@ -205,19 +188,11 @@ final class AudioEngineController: ObservableObject {
     }
 
     private func applyChannels(_ channels: [MixerChannel]) {
-        guard let channel = channels.first,
-              let eq = channelEQ else { return }
+        guard let channel = channels.first else { return }
         engine.mainMixerNode.outputVolume = channel.mute
             ? 0
             : Float(AudioGain.linear(fromDecibels: channel.gainDb))
         engine.mainMixerNode.pan = Float(channel.pan)
-        for (index, band) in channel.eq.bands.enumerated() {
-            guard index < eq.bands.count else { continue }
-            eq.bands[index].frequency = band.freqHz
-            eq.bands[index].bandwidth = band.q
-            eq.bands[index].gain = band.gainDb
-            eq.bands[index].bypass = !channel.eq.enabled
-        }
     }
 
     private func startMeterTimer() {
@@ -244,23 +219,6 @@ final class AudioEngineController: ObservableObject {
         }
         for lane in 0..<peakLevels.count {
             peakLevels[lane] *= 0.78
-        }
-    }
-
-    nonisolated private func updateMeter(_ buffer: AVAudioPCMBuffer) {
-        guard let channels = buffer.floatChannelData else { return }
-        let frameCount = Int(buffer.frameLength)
-        var peak = Float(0)
-        for channel in 0..<Int(buffer.format.channelCount) {
-            for frame in 0..<frameCount {
-                peak = max(peak, abs(channels[channel][frame]))
-            }
-        }
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            for lane in 0..<self.peakLevels.count {
-                self.peakLevels[lane] = max(self.peakLevels[lane], peak)
-            }
         }
     }
 
@@ -327,12 +285,7 @@ final class AudioEngineController: ObservableObject {
     }
 
     private func tearDown(deactivateSession: Bool) {
-        inputNode?.removeTap(onBus: 0)
         engine.stop()
-        if let channelEQ {
-            engine.detach(channelEQ)
-        }
-        channelEQ = nil
         inputNode = nil
         engine = AVAudioEngine()
         sampleRate = 0
