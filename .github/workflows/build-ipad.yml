@@ -20,6 +20,9 @@ jobs:
             brew install xcodegen
           fi
 
+      - name: Test mixer core
+        run: swift test
+
       - name: Generate Xcode project
         run: xcodegen generate --spec project.yml
 
