@@ -20,14 +20,7 @@ enum CrashReporter {
         try? FileManager.default.removeItem(at: url)
         logPath = strdup(url.path)
 
-        NSSetUncaughtExceptionHandler { exception in
-            let stack = exception.callStackSymbols.joined(separator: "\n")
-            write(
-                "UNCAUGHT EXCEPTION\n" +
-                "\(exception.name.rawValue): \(exception.reason ?? "unknown")\n" +
-                "\(stack)\n"
-            )
-        }
+        NSSetUncaughtExceptionHandler(uncaughtExceptionHandler)
 
         for signal in signals {
             Darwin.signal(signal, crashSignalHandler)
@@ -44,6 +37,15 @@ enum CrashReporter {
         writeRaw("SIGNAL \(signal)\n")
     }
 
+    static func logException(_ exception: NSException) {
+        let stack = exception.callStackSymbols.joined(separator: "\n")
+        write(
+            "UNCAUGHT EXCEPTION\n" +
+            "\(exception.name.rawValue): \(exception.reason ?? "unknown")\n" +
+            "\(stack)\n"
+        )
+    }
+
     private static func writeRaw(_ message: String) {
         guard let logPath else { return }
         let descriptor = open(logPath, O_CREAT | O_WRONLY | O_APPEND, S_IRUSR | S_IWUSR)
@@ -58,6 +60,10 @@ enum CrashReporter {
     private static func write(_ message: String) {
         writeRaw(message)
     }
+}
+
+private let uncaughtExceptionHandler: @convention(c) (NSException) -> Void = { exception in
+    CrashReporter.logException(exception)
 }
 
 private let crashSignalHandler: @convention(c) (Int32) -> Void = { signal in
