@@ -1,20 +1,8 @@
 import AVFoundation
 import Combine
-import Darwin
 import MixerCore
 import os.log
 
-/// Owns the AVAudioEngine lifecycle and bridges hardware I/O to the
-/// lock-free `RealtimeAudioProcessor` mixer core.
-///
-/// Audio graph:
-///
-///     inputNode ──installTap──▶ C ring buffer ──AVAudioSourceNode──▶ mainMixer ──▶ output
-///
-/// Every hardware input channel of the active route is written into the ring
-/// by the input tap; each mixer lane then selects its input channel via
-/// `MixerChannel.input`.  Gain, pan, mute, solo, and the 4-band EQ all run
-/// inside the C render path, so per-channel control is real, not cosmetic.
 @MainActor
 final class AudioEngineController: ObservableObject {
     private static let logger = Logger(
@@ -33,8 +21,8 @@ final class AudioEngineController: ObservableObject {
     private var lifecycle = AudioEngineLifecycle()
     private var engine = AVAudioEngine()
     private var inputNode: AVAudioInputNode?
-    private var sourceNode: AVAudioSourceNode?
-    private var processor: RealtimeAudioProcessor?
+    private var channelEQs: [AVAudioUnitEQ] = []
+    private var channelMixers: [AVAudioMixerNode] = []
     private var routeObserver: NSObjectProtocol?
     private var interruptionObserver: NSObjectProtocol?
     private var meterTimer: Timer?
@@ -193,67 +181,27 @@ final class AudioEngineController: ObservableObject {
         inputNode = input
         inputChannelCount = min(Int(inputFormat.channelCount), 32)
 
-        // The mixer core owns every hardware input channel; lanes select
-        // their channel through `setChannel(inputChannel:)`.
-        guard let proc = RealtimeAudioProcessor(
-            channelCount: 32,
-            capacityFrames: 16_384,
-            sampleRate: Float(inputFormat.sampleRate)
-        ) else {
-            throw AudioEngineError.processorUnavailable
-        }
-        processor = proc
-
-        // Input side: tap writes each hardware channel into the ring buffer.
-        let tapFrames = AVAudioFrameCount(max(256, preferredBufferFrames))
-        input.installTap(onBus: 0, bufferSize: tapFrames, format: inputFormat) { buffer, _ in
-            guard let channelData = buffer.floatChannelData else { return }
-            let frames = Int(buffer.frameLength)
-            let channels = min(Int(buffer.format.channelCount), 32)
-            guard frames > 0,
-                  proc.beginInputWrite(frameCount: frames) else { return }
-            for channel in 0..<channels {
-                proc.writeInputChannel(
-                    channel: channel,
-                    samples: channelData[channel],
-                    frameCount: frames
-                )
+        channelEQs.removeAll(keepingCapacity: true)
+        channelMixers.removeAll(keepingCapacity: true)
+        for _ in 0..<6 {
+            let eq = AVAudioUnitEQ(numberOfBands: 4)
+            for (index, band) in eq.bands.enumerated() {
+                band.filterType = index == 0
+                    ? .lowShelf
+                    : index == 3 ? .highShelf : .parametric
+                band.frequency = [80, 250, 2500, 10000][index]
+                band.bandwidth = index == 0 || index == 3 ? 0.7 : 1
+                band.gain = 0
             }
-            proc.commitInputWrite(frameCount: frames)
+            let mixer = AVAudioMixerNode()
+            engine.attach(eq)
+            engine.attach(mixer)
+            engine.connect(input, to: eq, format: inputFormat)
+            engine.connect(eq, to: mixer, format: inputFormat)
+            engine.connect(mixer, to: engine.mainMixerNode, format: inputFormat)
+            channelEQs.append(eq)
+            channelMixers.append(mixer)
         }
-
-        // Output side: the source node renders the mixed stereo bus.
-        guard let stereoFormat = AVAudioFormat(
-            commonFormat: .pcmFormatFloat32,
-            sampleRate: inputFormat.sampleRate,
-            channels: 2,
-            interleaved: false
-        ) else {
-            throw AudioEngineError.processorUnavailable
-        }
-
-        let source = AVAudioSourceNode(format: stereoFormat) { _, _, frameCount, audioBufferList in
-            let buffers = UnsafeMutableAudioBufferListPointer(
-                UnsafeMutablePointer(mutating: audioBufferList)
-            )
-            guard buffers.count >= 2,
-                  let left = buffers[0].mData?.assumingMemoryBound(to: Float.self),
-                  let right = buffers[1].mData?.assumingMemoryBound(to: Float.self)
-            else {
-                for buffer in buffers {
-                    if let data = buffer.mData {
-                        memset(data, 0, Int(buffer.mDataByteSize))
-                    }
-                }
-                return noErr
-            }
-            proc.render(left: left, right: right, frames: Int(frameCount))
-            return noErr
-        }
-
-        engine.attach(source)
-        engine.connect(source, to: engine.mainMixerNode, format: stereoFormat)
-        sourceNode = source
 
         engine.mainMixerNode.outputVolume = masterMuted ? 0 : Float(masterGain)
         applyChannels(latestChannels)
@@ -264,43 +212,29 @@ final class AudioEngineController: ObservableObject {
         CrashReporter.log("audio engine started")
     }
 
-    /// Push mixer state (routing, gain, pan, mute/solo, EQ) into the core.
     private func applyChannels(_ channels: [MixerChannel]) {
-        guard let proc = processor else { return }
         let soloActive = channels.contains { $0.solo }
 
-        for lane in 0..<32 {
+        for lane in 0..<channelMixers.count {
             guard lane < channels.count else {
-                proc.setChannel(lane: lane, inputChannel: -1, gain: 0, pan: 0,
-                                muted: true, soloActive: false,
-                                soloed: false, enabled: false)
+                channelMixers[lane].outputVolume = 0
                 continue
             }
             let channel = channels[lane]
+            let audible = !channel.mute && (!soloActive || channel.solo)
+            channelMixers[lane].outputVolume = audible
+                ? Float(AudioGain.linear(fromDecibels: channel.gainDb))
+                : 0
+            channelMixers[lane].pan = Float(channel.pan)
 
-            let inputIndex: Int
-            if case .interfaceInput(let index) = channel.input,
-               index >= 0, index < inputChannelCount {
-                inputIndex = index
-            } else {
-                inputIndex = -1
+            let eq = channelEQs[lane]
+            for (index, band) in channel.eq.bands.enumerated() {
+                guard index < eq.bands.count else { continue }
+                eq.bands[index].frequency = band.freqHz
+                eq.bands[index].bandwidth = band.q
+                eq.bands[index].gain = band.gainDb
+                eq.bands[index].bypass = !channel.eq.enabled
             }
-
-            proc.setChannel(
-                lane: lane,
-                inputChannel: inputIndex,
-                gain: Float(AudioGain.linear(fromDecibels: channel.gainDb)),
-                pan: Float(channel.pan),
-                muted: channel.mute,
-                soloActive: soloActive,
-                soloed: channel.solo,
-                enabled: true
-            )
-
-            for (bandIndex, band) in channel.eq.bands.enumerated() {
-                proc.setEQBand(lane: lane, band: bandIndex, eq: band)
-            }
-            proc.setEQEnabled(lane: lane, enabled: channel.eq.enabled)
         }
     }
 
@@ -329,19 +263,9 @@ final class AudioEngineController: ObservableObject {
             )
         }
 
-        var levels = peakLevels
-        for lane in levels.indices {
-            levels[lane] *= 0.82
+        for lane in peakLevels.indices {
+            peakLevels[lane] *= 0.78
         }
-
-        if let proc = processor {
-            let activeLanes = min(32, max(latestChannels.count, 1))
-            for lane in 0..<activeLanes {
-                let peak = proc.getPeak(lane: lane)
-                levels[lane] = max(levels[lane], peak)
-            }
-        }
-        peakLevels = levels
     }
 
     // MARK: - Route / interruption handling
@@ -409,16 +333,13 @@ final class AudioEngineController: ObservableObject {
     }
 
     private func tearDown(deactivateSession: Bool) {
-        if let input = inputNode {
-            input.removeTap(onBus: 0)
-        }
         engine.stop()
-        if let source = sourceNode {
-            engine.detach(source)
+        for node in channelEQs + channelMixers {
+            engine.detach(node)
         }
-        sourceNode = nil
+        channelEQs.removeAll()
+        channelMixers.removeAll()
         inputNode = nil
-        processor = nil
         engine = AVAudioEngine()
         sampleRate = 0
         bufferFrames = 0
@@ -438,12 +359,10 @@ final class AudioEngineController: ObservableObject {
 
 private enum AudioEngineError: LocalizedError {
     case noInput
-    case processorUnavailable
 
     var errorDescription: String? {
         switch self {
         case .noInput: "No audio input available"
-        case .processorUnavailable: "Mixer DSP core unavailable"
         }
     }
 }
