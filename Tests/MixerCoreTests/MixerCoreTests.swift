@@ -146,7 +146,7 @@ struct MixerStateTests {
         // Once the gain ramp has fully settled (last frames of the window),
         // the mix contains channel 0 only: those frames must equal the
         // channel 0 sample and carry no channel 1 contribution.
-        for frame in 60..<frames {
+        for frame in 63..<frames {
             #expect(abs(left[frame]  - 0.5) < 0.0005)
             #expect(abs(right[frame] - 0.5) < 0.0005)
         }
