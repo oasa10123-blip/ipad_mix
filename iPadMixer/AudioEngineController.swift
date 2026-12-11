@@ -21,6 +21,7 @@ final class AudioEngineController: ObservableObject {
     private var lifecycle = AudioEngineLifecycle()
     private var engine = AVAudioEngine()
     private var inputNode: AVAudioInputNode?
+    private var channelEQ: AVAudioUnitEQ?
     private var routeObserver: NSObjectProtocol?
     private var interruptionObserver: NSObjectProtocol?
     private var meterTimer: Timer?
@@ -177,7 +178,19 @@ final class AudioEngineController: ObservableObject {
         inputNode = input
         inputChannelCount = min(Int(inputFormat.channelCount), 32)
 
-        engine.connect(input, to: engine.mainMixerNode, format: inputFormat)
+        let eq = AVAudioUnitEQ(numberOfBands: 4)
+        for (index, band) in eq.bands.enumerated() {
+            band.filterType = index == 0
+                ? .lowShelf
+                : index == 3 ? .highShelf : .parametric
+            band.frequency = [80, 250, 2500, 10000][index]
+            band.bandwidth = index == 0 || index == 3 ? 0.7 : 1
+            band.gain = 0
+        }
+        channelEQ = eq
+        engine.attach(eq)
+        engine.connect(input, to: eq, format: inputFormat)
+        engine.connect(eq, to: engine.mainMixerNode, format: inputFormat)
         engine.mainMixerNode.outputVolume = masterMuted ? 0 : Float(masterGain)
         applyChannels(latestChannels)
         CrashReporter.log("audio graph ready")
@@ -188,11 +201,19 @@ final class AudioEngineController: ObservableObject {
     }
 
     private func applyChannels(_ channels: [MixerChannel]) {
-        guard let channel = channels.first else { return }
+        guard let channel = channels.first,
+              let eq = channelEQ else { return }
         engine.mainMixerNode.outputVolume = channel.mute
             ? 0
             : Float(AudioGain.linear(fromDecibels: channel.gainDb))
         engine.mainMixerNode.pan = Float(channel.pan)
+        for (index, band) in channel.eq.bands.enumerated() {
+            guard index < eq.bands.count else { continue }
+            eq.bands[index].frequency = band.freqHz
+            eq.bands[index].bandwidth = band.q
+            eq.bands[index].gain = band.gainDb
+            eq.bands[index].bypass = !channel.eq.enabled
+        }
     }
 
     private func startMeterTimer() {
@@ -286,6 +307,10 @@ final class AudioEngineController: ObservableObject {
 
     private func tearDown(deactivateSession: Bool) {
         engine.stop()
+        if let channelEQ {
+            engine.detach(channelEQ)
+        }
+        channelEQ = nil
         inputNode = nil
         engine = AVAudioEngine()
         sampleRate = 0
