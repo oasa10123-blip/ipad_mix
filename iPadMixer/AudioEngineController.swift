@@ -264,8 +264,9 @@ final class AudioEngineController: ObservableObject {
                 peak = max(peak, abs(samples[frame]))
             }
         }
+        let capturedPeak = peak
         meterPeakLock.withLock { currentPeak in
-            currentPeak = max(currentPeak, peak)
+            currentPeak = max(currentPeak, capturedPeak)
         }
     }
 
