@@ -779,6 +779,8 @@ private struct SceneConsole: View {
 private struct SettingsView: View {
     @ObservedObject var vm: MixerViewModel
     @Environment(\.dismiss) private var dismiss
+    @State private var showShareSheet = false
+    @State private var showCrashLog = false
 
     var body: some View {
         NavigationStack {
@@ -810,6 +812,14 @@ private struct SettingsView: View {
                     Text("Native AVAudioEngine EQ and mixer")
                     Text("Optimized for iPad mini 5")
                 }
+                Section("DIAGNOSTICS") {
+                    Button("Share crash log") {
+                        showShareSheet = true
+                    }
+                    Button("View crash log") {
+                        showCrashLog = true
+                    }
+                }
             }
             .navigationTitle("Settings")
             .toolbar {
@@ -819,5 +829,39 @@ private struct SettingsView: View {
             }
         }
         .preferredColorScheme(.dark)
+        .sheet(isPresented: $showShareSheet) {
+            ShareSheet(items: [CrashReporter.fileURL])
+        }
+        .sheet(isPresented: $showCrashLog) {
+            NavigationStack {
+                ScrollView {
+                    Text(CrashReporter.contents())
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(MX.text)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding()
+                }
+                .background(MX.background)
+                .navigationTitle("Crash Log")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Done") { showCrashLog = false }
+                    }
+                }
+            }
+            .preferredColorScheme(.dark)
+        }
     }
+}
+
+private struct ShareSheet: UIViewControllerRepresentable {
+    let items: [Any]
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController,
+                                context: Context) {}
 }

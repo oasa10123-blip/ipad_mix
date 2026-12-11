@@ -9,6 +9,15 @@ enum CrashReporter {
         SIGABRT, SIGBUS, SIGFPE, SIGILL, SIGSEGV, SIGTRAP
     ]
 
+    static var fileURL: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent(fileName)
+    }
+
+    static func contents() -> String {
+        (try? String(contentsOf: fileURL, encoding: .utf8)) ?? "No crash log yet."
+    }
+
     static func install() {
         guard logPath == nil else { return }
 
