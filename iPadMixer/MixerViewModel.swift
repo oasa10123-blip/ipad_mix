@@ -116,6 +116,10 @@ final class MixerViewModel: ObservableObject {
         audioEngine.updateMasterMute(masterMuted)
     }
 
+    func setBufferFrames(_ frames: Int) async {
+        await audioEngine.setPreferredBufferFrames(frames)
+    }
+
     // ── Peak levels passthrough ─────────────────────────────────────────────
     func peakLevel(for channelIndex: Int) -> Float {
         guard channelIndex < audioEngine.peakLevels.count else { return 0 }

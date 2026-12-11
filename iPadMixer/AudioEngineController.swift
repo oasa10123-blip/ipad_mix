@@ -17,6 +17,7 @@ final class AudioEngineController: ObservableObject {
     @Published private(set) var bufferFrames        = 0
     @Published private(set) var ioLatencyMilliseconds = 0.0
     @Published private(set) var inputChannelCount   = 0
+    @Published private(set) var preferredBufferFrames = 512
     /// Peak levels for every mixer lane (0…1). Updated at ~24 Hz.
     @Published private(set) var peakLevels: [Float] = Array(repeating: 0, count: 32)
 
@@ -34,9 +35,15 @@ final class AudioEngineController: ObservableObject {
     private var latestChannels: [MixerChannel] = []
     private var masterGain = 1.0
     private var masterMuted = false
+    private let meterDispatchLock = OSAllocatedUnfairLock(initialState: 0.0)
 
     // ── Init ───────────────────────────────────────────────────────────────
     init() {
+        let storedBufferFrames = UserDefaults.standard.integer(forKey: "preferredBufferFrames")
+        if Self.supportedBufferFrames.contains(storedBufferFrames) {
+            preferredBufferFrames = storedBufferFrames
+        }
+
         routeObserver = NotificationCenter.default.addObserver(
             forName: AVAudioSession.routeChangeNotification,
             object: AVAudioSession.sharedInstance(),
@@ -82,6 +89,20 @@ final class AudioEngineController: ObservableObject {
     func updateMasterMute(_ muted: Bool) {
         masterMuted = muted
         engine.mainMixerNode.outputVolume = muted ? 0 : Float(masterGain)
+    }
+
+    func setPreferredBufferFrames(_ frames: Int) async {
+        guard Self.supportedBufferFrames.contains(frames),
+              frames != preferredBufferFrames else { return }
+        let wasRunning = lifecycle.startRequested
+        if wasRunning {
+            stop()
+        }
+        preferredBufferFrames = frames
+        UserDefaults.standard.set(frames, forKey: "preferredBufferFrames")
+        if wasRunning {
+            await start()
+        }
     }
 
     // ── Toggle ─────────────────────────────────────────────────────────────
@@ -143,9 +164,9 @@ final class AudioEngineController: ObservableObject {
                                           .allowBluetooth,
                                           .allowBluetoothA2DP])
         try session.setPreferredSampleRate(48_000)
-        // 512 frames is a safer target for older iPad hardware. iOS may use a
-        // larger buffer, and the processor has enough headroom for that.
-        try session.setPreferredIOBufferDuration(512.0 / 48_000.0)
+        try session.setPreferredIOBufferDuration(
+            Double(preferredBufferFrames) / 48_000.0
+        )
         try session.setActive(true)
 
         let input       = engine.inputNode
@@ -172,7 +193,9 @@ final class AudioEngineController: ObservableObject {
             channelMixers.append(mixer)
         }
 
-        input.installTap(onBus: 0, bufferSize: 512, format: inputFormat) {
+        input.installTap(onBus: 0,
+                         bufferSize: AVAudioFrameCount(preferredBufferFrames),
+                         format: inputFormat) {
             [weak self] buffer, _ in
             self?.updateMeter(buffer: buffer)
         }
@@ -245,6 +268,14 @@ final class AudioEngineController: ObservableObject {
                 peak = max(peak, abs(samples[frame]))
             }
         }
+
+        let now = ProcessInfo.processInfo.systemUptime
+        let shouldDispatch = meterDispatchLock.withLock { lastDispatch in
+            guard now - lastDispatch >= 1.0 / 24.0 else { return false }
+            lastDispatch = now
+            return true
+        }
+        guard shouldDispatch else { return }
 
         Task { @MainActor [weak self] in
             self?.updateMeter(peak: peak)
@@ -367,6 +398,8 @@ final class AudioEngineController: ObservableObject {
     }
 
     private func publishState() { connectionState = lifecycle.state }
+
+    static let supportedBufferFrames = [32, 64, 128, 256, 512, 1024]
 }
 
 // MARK: - Errors

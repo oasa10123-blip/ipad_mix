@@ -775,6 +775,17 @@ private struct SettingsView: View {
                                    value: vm.audioEngine.bufferFrames > 0
                                    ? "\(vm.audioEngine.bufferFrames) frames"
                                    : "Not started")
+                    Picker("Buffer target",
+                           selection: Binding(
+                            get: { vm.audioEngine.preferredBufferFrames },
+                            set: { frames in
+                                Task { await vm.setBufferFrames(frames) }
+                            }
+                           )) {
+                        ForEach([32, 64, 128, 256, 512, 1024], id: \.self) { frames in
+                            Text("\(frames) frames").tag(frames)
+                        }
+                    }
                     LabeledContent("Input channels",
                                    value: "\(vm.audioEngine.inputChannelCount)")
                 }
