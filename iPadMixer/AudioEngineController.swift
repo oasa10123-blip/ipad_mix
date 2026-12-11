@@ -24,13 +24,16 @@ final class AudioEngineController: ObservableObject {
     private var lifecycle        = AudioEngineLifecycle()
     private var engine           = AVAudioEngine()
     private var inputNode: AVAudioInputNode?
-    private var sourceNode: AVAudioSourceNode?
-    private var processor: RealtimeAudioProcessor?
+    private var channelMixers: [AVAudioMixerNode] = []
+    private var channelEQs: [AVAudioUnitEQ] = []
+    private var meterValues = Array(repeating: Float(0), count: 6)
 
     private var routeObserver:       NSObjectProtocol?
     private var interruptionObserver: NSObjectProtocol?
     private var meterTimer:          Timer?
     private var latestChannels: [MixerChannel] = []
+    private var masterGain = 1.0
+    private var masterMuted = false
 
     // ── Init ───────────────────────────────────────────────────────────────
     init() {
@@ -68,8 +71,17 @@ final class AudioEngineController: ObservableObject {
     // ── Channel update (called when mixer state changes) ───────────────────
     func updateChannels(_ channels: [MixerChannel]) {
         latestChannels = channels
-        guard let proc = processor else { return }
-        applyChannels(channels, to: proc)
+        applyChannels(channels)
+    }
+
+    func updateMasterGain(_ gainDb: Double) {
+        masterGain = AudioGain.linear(fromDecibels: gainDb)
+        engine.mainMixerNode.outputVolume = masterMuted ? 0 : Float(masterGain)
+    }
+
+    func updateMasterMute(_ muted: Bool) {
+        masterMuted = muted
+        engine.mainMixerNode.outputVolume = muted ? 0 : Float(masterGain)
     }
 
     // ── Toggle ─────────────────────────────────────────────────────────────
@@ -142,64 +154,31 @@ final class AudioEngineController: ObservableObject {
         guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0
         else { throw AudioEngineError.noInput }
 
-        let availableInputs = min(Int(inputFormat.channelCount), 32)
-        let sr = Float(inputFormat.sampleRate)
+        inputNode = input
+        inputChannelCount = min(Int(inputFormat.channelCount), 32)
 
-        // Ring buffer capacity: 8192 frames gives ~170 ms headroom at 48 kHz.
-        // This is well above the largest tap buffer iOS may deliver (~4096 fr).
-        guard let proc = RealtimeAudioProcessor(
-            channelCount: availableInputs,
-            capacityFrames: 8192,
-            sampleRate: sr
-        ) else { throw AudioEngineError.processorUnavailable }
+        channelMixers.removeAll(keepingCapacity: true)
+        channelEQs.removeAll(keepingCapacity: true)
 
-        processor         = proc
-        inputNode         = input
-        inputChannelCount = availableInputs
+        for lane in 0..<6 {
+            let eq = makeChannelEQ()
+            let mixer = AVAudioMixerNode()
+            engine.attach(eq)
+            engine.attach(mixer)
+            engine.connect(input, to: eq, format: inputFormat)
+            engine.connect(eq, to: mixer, format: inputFormat)
+            engine.connect(mixer, to: engine.mainMixerNode, format: inputFormat)
+            channelEQs.append(eq)
+            channelMixers.append(mixer)
 
-        // Push initial EQ to processor before first audio arrives
-        applyChannels(latestChannels, to: proc)
-
-        // Output format: 32-bit float non-interleaved stereo
-        guard let outputFormat = AVAudioFormat(
-            commonFormat: .pcmFormatFloat32,
-            sampleRate: inputFormat.sampleRate,
-            channels: 2,
-            interleaved: false
-        ) else { throw AudioEngineError.invalidOutputFormat }
-
-        // SourceNode: drives the render callback on the real-time audio thread
-        let realtimeSource = AVAudioSourceNode(format: outputFormat) {
-            [proc] _, _, frameCount, outputData in
-            let bufs = UnsafeMutableAudioBufferListPointer(outputData)
-            guard bufs.count >= 2,
-                  let L = bufs[0].mData,
-                  let R = bufs[1].mData else { return kAudio_ParamError }
-            proc.render(
-                left:   L.assumingMemoryBound(to: Float.self),
-                right:  R.assumingMemoryBound(to: Float.self),
-                frames: Int(frameCount)
-            )
-            return noErr
+            mixer.installTap(onBus: 0, bufferSize: 256, format: inputFormat) {
+                [weak self] buffer, _ in
+                self?.updateMeter(lane: lane, buffer: buffer)
+            }
         }
-        sourceNode = realtimeSource
-        engine.attach(realtimeSource)
-        engine.connect(realtimeSource, to: engine.mainMixerNode, format: outputFormat)
-        engine.mainMixerNode.outputVolume = 1
 
-        // Tap on the input node — feeds ring buffer from the tap callback thread
-        // bufferSize hint is ignored by iOS, actual size can be up to ~4096 fr;
-        // our 8192-frame ring handles the worst case.
-        input.installTap(onBus: 0,
-                         bufferSize: 256,
-                         format: inputFormat) { [proc] buffer, _ in
-            guard let data = buffer.floatChannelData else { return }
-            proc.appendInput(
-                channelData: data,
-                channelCount: Int(buffer.format.channelCount),
-                frameCount:   Int(buffer.frameLength)
-            )
-        }
+        engine.mainMixerNode.outputVolume = masterMuted ? 0 : Float(masterGain)
+        applyChannels(latestChannels)
 
         engine.prepare()
         try engine.start()
@@ -207,46 +186,75 @@ final class AudioEngineController: ObservableObject {
     }
 
     // ── Apply mixer state to the C processor ─────────────────────────────
-    private func applyChannels(_ channels: [MixerChannel],
-                               to proc: RealtimeAudioProcessor) {
+    private func applyChannels(_ channels: [MixerChannel]) {
         let soloActive = channels.contains { $0.solo }
 
-        for lane in 0..<32 {
-            if lane >= channels.count {
-                proc.setChannel(lane: lane, inputChannel: -1,
-                                gain: 1, pan: 0,
-                                muted: true, soloActive: false,
-                                soloed: false, enabled: false)
+        for lane in 0..<channelMixers.count {
+            guard lane < channels.count else {
+                channelMixers[lane].outputVolume = 0
                 continue
             }
 
-            let ch = channels[lane]
+            let channel = channels[lane]
+            let audible = channel.output == .main &&
+                !channel.mute &&
+                (!soloActive || channel.solo)
+            channelMixers[lane].outputVolume = audible
+                ? Float(AudioGain.linear(fromDecibels: channel.gainDb))
+                : 0
+            channelMixers[lane].pan = Float(channel.pan)
 
-            let inputIndex: Int = {
-                if case .interfaceInput(let i) = ch.input,
-                   i >= 0, i < inputChannelCount { return i }
-                return -1
-            }()
-
-            let gain = Float(AudioGain.linear(fromDecibels: ch.gainDb))
-
-            proc.setChannel(
-                lane:        lane,
-                inputChannel: inputIndex,
-                gain:         gain,
-                pan:          Float(ch.pan),
-                muted:        ch.mute,
-                soloActive:   soloActive,
-                soloed:       ch.solo,
-                enabled:      ch.output == .main
-            )
-
-            // EQ per band
-            for (bandIdx, band) in ch.eq.bands.enumerated() {
-                proc.setEQBand(lane: lane, band: bandIdx, eq: band)
+            for (bandIndex, band) in channel.eq.bands.enumerated() {
+                guard bandIndex < channelEQs[lane].bands.count else { continue }
+                let filter = channelEQs[lane].bands[bandIndex]
+                filter.filterType = bandIndex == 0
+                    ? .lowShelf
+                    : bandIndex == 3 ? .highShelf : .parametric
+                filter.frequency = band.freqHz
+                filter.bandwidth = band.q
+                filter.gain = band.gainDb
+                filter.bypass = !channel.eq.enabled
             }
-            proc.setEQEnabled(lane: lane, enabled: ch.eq.enabled)
         }
+    }
+
+    private func makeChannelEQ() -> AVAudioUnitEQ {
+        let eq = AVAudioUnitEQ(numberOfBands: 4)
+        let frequencies: [Float] = [80, 250, 2500, 10000]
+        for (index, band) in eq.bands.enumerated() {
+            band.filterType = index == 0
+                ? .lowShelf
+                : index == 3 ? .highShelf : .parametric
+            band.frequency = frequencies[index]
+            band.bandwidth = index == 0 || index == 3 ? 0.7 : 1
+            band.gain = 0
+        }
+        return eq
+    }
+
+    nonisolated private func updateMeter(lane: Int, buffer: AVAudioPCMBuffer) {
+        guard lane >= 0, lane < 6,
+              let channelData = buffer.floatChannelData else { return }
+        var peak = Float(0)
+        let channelCount = Int(buffer.format.channelCount)
+        let frameCount = Int(buffer.frameLength)
+        guard channelCount > 0, frameCount > 0 else { return }
+
+        for channel in 0..<channelCount {
+            let samples = channelData[channel]
+            for frame in 0..<frameCount {
+                peak = max(peak, abs(samples[frame]))
+            }
+        }
+
+        Task { @MainActor [weak self] in
+            self?.updateMeter(lane: lane, peak: peak)
+        }
+    }
+
+    private func updateMeter(lane: Int, peak: Float) {
+        guard lane >= 0, lane < meterValues.count else { return }
+        meterValues[lane] = max(meterValues[lane], peak)
     }
 
     // ── Metering timer (~24 Hz, non-realtime) ────────────────────────────
@@ -263,13 +271,11 @@ final class AudioEngineController: ObservableObject {
     }
 
     private func pollMeters() {
-        guard let proc = processor else { return }
-        var levels = [Float](repeating: 0, count: 32)
-        for lane in 0..<32 {
-            levels[lane] = proc.getPeak(lane: lane)
-        }
+        let levels = meterValues
+        meterValues = Array(repeating: 0, count: 6)
+
         // Smooth: blend 40% new reading with 60% old (simple IIR decay)
-        for i in 0..<32 {
+        for i in 0..<peakLevels.count {
             peakLevels[i] = peakLevels[i] * 0.6 + levels[i] * 0.4
         }
     }
@@ -341,18 +347,21 @@ final class AudioEngineController: ObservableObject {
 
     // ── Tear down ─────────────────────────────────────────────────────────
     private func tearDown(deactivateSession: Bool) {
-        if let inputNode {
-            inputNode.removeTap(onBus: 0)
+        for mixer in channelMixers {
+            mixer.removeTap(onBus: 0)
         }
         engine.stop()
-        if let sn = sourceNode { engine.detach(sn) }
-        sourceNode = nil
-        inputNode  = nil
-        processor  = nil
+        for node in channelEQs + channelMixers {
+            engine.detach(node)
+        }
+        channelEQs.removeAll()
+        channelMixers.removeAll()
+        inputNode = nil
         engine     = AVAudioEngine()
         sampleRate = 0
         bufferFrames = 0
         ioLatencyMilliseconds = 0
+        meterValues = Array(repeating: 0, count: 6)
         if deactivateSession {
             try? AVAudioSession.sharedInstance()
                 .setActive(false, options: .notifyOthersOnDeactivation)
@@ -364,13 +373,11 @@ final class AudioEngineController: ObservableObject {
 
 // MARK: - Errors
 private enum AudioEngineError: LocalizedError {
-    case noInput, processorUnavailable, invalidOutputFormat
+    case noInput
 
     var errorDescription: String? {
         switch self {
-        case .noInput:              "No audio input available"
-        case .processorUnavailable: "Could not allocate audio processor"
-        case .invalidOutputFormat:  "Could not create output format"
+        case .noInput: "No audio input available"
         }
     }
 }

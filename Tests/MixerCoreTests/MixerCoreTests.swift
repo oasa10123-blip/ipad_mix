@@ -169,11 +169,11 @@ struct MixerStateTests {
         lc.stop();              #expect(lc.state == .stopped)
     }
 
-    @Test("Channel count defaults to 16")
+    @Test("Channel count defaults to 6")
     @MainActor
     func channelCount() {
         let mixer = MixerState()
-        #expect(mixer.channels.count == 16)
+        #expect(mixer.channels.count == 6)
     }
 
     @Test("Gain is clamped to -60…+12 dB")

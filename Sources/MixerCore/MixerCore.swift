@@ -129,7 +129,7 @@ public enum MixerParameter: Equatable, Sendable {
 public final class MixerState: ObservableObject {
     @Published public private(set) var channels: [MixerChannel]
 
-    public init(channelCount: Int = 16) {
+    public init(channelCount: Int = 6) {
         channels = (0..<channelCount).map { i in
             MixerChannel(
                 name: "CH \(i + 1)",

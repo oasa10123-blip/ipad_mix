@@ -4,9 +4,11 @@ import MixerCore
 
 @MainActor
 final class MixerViewModel: ObservableObject {
-    @Published var mixer        = MixerState(channelCount: 16)
+    @Published var mixer        = MixerState(channelCount: 6)
     @Published var audioEngine  = AudioEngineController()
     @Published var selectedChannelId: UUID?
+    @Published var masterGainDb: Double = 0
+    @Published var masterMuted = false
 
     private var cancellables = Set<AnyCancellable>()
 
@@ -103,6 +105,16 @@ final class MixerViewModel: ObservableObject {
 
     // ── Engine control ──────────────────────────────────────────────────────
     func toggleAudioEngine() async { await audioEngine.toggle() }
+
+    func setMasterGain(_ value: Double) {
+        masterGainDb = min(12, max(-60, value))
+        audioEngine.updateMasterGain(masterGainDb)
+    }
+
+    func toggleMasterMute() {
+        masterMuted.toggle()
+        audioEngine.updateMasterMute(masterMuted)
+    }
 
     // ── Peak levels passthrough ─────────────────────────────────────────────
     func peakLevel(for channelIndex: Int) -> Float {
