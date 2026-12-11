@@ -264,8 +264,8 @@ final class AudioEngineController: ObservableObject {
 
     private func makeGate() -> AVAudioUnitEffect {
         var description = AudioComponentDescription()
-        description.componentType = kAudioUnitType_DynamicsProcessor
-        description.componentSubType = kAudioUnitSubType_AUiDynamicsProcessor
+        description.componentType = kAudioUnitType_Effect
+        description.componentSubType = kAudioUnitSubType_DynamicsProcessor
         description.componentManufacturer = kAudioUnitManufacturer_Apple
         return AVAudioUnitEffect(audioComponentDescription: description)
     }
