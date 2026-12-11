@@ -23,12 +23,13 @@ struct MixerStateTests {
 
         var input: [Float] = [0.25, -0.5]
         var inputChannels: [UnsafeMutablePointer<Float>] = []
+        let frameCount = input.count
         input.withUnsafeMutableBufferPointer { buf in
             inputChannels = [buf.baseAddress!]
             inputChannels.withUnsafeBufferPointer { chPtrs in
                 processor.appendInput(channelData: chPtrs.baseAddress!,
                                       channelCount: 1,
-                                      frameCount: input.count)
+                                      frameCount: frameCount)
             }
         }
 
@@ -56,12 +57,13 @@ struct MixerStateTests {
 
         var input: [Float] = [0.5, 0.5]
         var inputChannels: [UnsafeMutablePointer<Float>] = []
+        let frameCount = input.count
         input.withUnsafeMutableBufferPointer { buf in
             inputChannels = [buf.baseAddress!]
             inputChannels.withUnsafeBufferPointer { chPtrs in
                 processor.appendInput(channelData: chPtrs.baseAddress!,
                                       channelCount: 1,
-                                      frameCount: input.count)
+                                      frameCount: frameCount)
             }
         }
 
@@ -97,13 +99,14 @@ struct MixerStateTests {
         var in0: [Float] = [1.0, 1.0, 1.0, 1.0]
         var in1: [Float] = [1.0, 1.0, 1.0, 1.0]
         var ptrs: [UnsafeMutablePointer<Float>] = []
+        let frameCount = in0.count
         in0.withUnsafeMutableBufferPointer { b0 in
             in1.withUnsafeMutableBufferPointer { b1 in
                 ptrs = [b0.baseAddress!, b1.baseAddress!]
                 ptrs.withUnsafeBufferPointer { pp in
                     processor.appendInput(channelData: pp.baseAddress!,
                                           channelCount: 2,
-                                          frameCount: in0.count)
+                                          frameCount: frameCount)
                 }
             }
         }
@@ -133,11 +136,12 @@ struct MixerStateTests {
 
         var input: [Float] = [0.8, 0.8]
         var ptrs: [UnsafeMutablePointer<Float>] = []
+        let frameCount = input.count
         input.withUnsafeMutableBufferPointer { buf in
             ptrs = [buf.baseAddress!]
             ptrs.withUnsafeBufferPointer { pp in
                 processor.appendInput(channelData: pp.baseAddress!,
-                                      channelCount: 1, frameCount: input.count)
+                                      channelCount: 1, frameCount: frameCount)
             }
         }
 
