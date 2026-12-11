@@ -387,11 +387,11 @@ private enum AudioEngineError: LocalizedError {
         switch self {
         case .noInput: "No audio input available"
         }
-
-        extension Notification.Name {
-            static let audioChannelCountChanged = Notification.Name(
-                "AudioChannelCountChanged"
-            )
-        }
     }
+}
+
+extension Notification.Name {
+    static let audioChannelCountChanged = Notification.Name(
+        "AudioChannelCountChanged"
+    )
 }
