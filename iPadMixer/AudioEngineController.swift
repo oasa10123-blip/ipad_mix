@@ -26,6 +26,7 @@ final class AudioEngineController: ObservableObject {
     private var interruptionObserver: NSObjectProtocol?
     private var meterTimer: Timer?
     private var heartbeatTicks = 0
+    private let meterPeakLock = OSAllocatedUnfairLock(initialState: Float(0))
     private var latestChannels: [MixerChannel] = []
     private var masterGain = 1.0
     private var masterMuted = false
@@ -192,6 +193,10 @@ final class AudioEngineController: ObservableObject {
         engine.connect(input, to: eq, format: inputFormat)
         engine.connect(eq, to: engine.mainMixerNode, format: inputFormat)
         engine.mainMixerNode.outputVolume = masterMuted ? 0 : Float(masterGain)
+        input.installTap(onBus: 0, bufferSize: 1024, format: inputFormat) {
+            [weak self] buffer, _ in
+            self?.updateMeter(buffer)
+        }
         applyChannels(latestChannels)
         CrashReporter.log("audio graph ready")
         engine.prepare()
@@ -238,8 +243,29 @@ final class AudioEngineController: ObservableObject {
                 "audio heartbeat state=\(connectionState) buffer=\(bufferFrames)"
             )
         }
+        let peak = meterPeakLock.withLock { value in
+            let current = value
+            value = 0
+            return current
+        }
         for lane in 0..<peakLevels.count {
-            peakLevels[lane] *= 0.78
+            peakLevels[lane] = peakLevels[lane] * 0.6 + peak * 0.4
+        }
+    }
+
+    nonisolated private func updateMeter(_ buffer: AVAudioPCMBuffer) {
+        guard let channelData = buffer.floatChannelData else { return }
+        let frameCount = Int(buffer.frameLength)
+        guard frameCount > 0 else { return }
+        var peak = Float(0)
+        for channel in 0..<Int(buffer.format.channelCount) {
+            let samples = channelData[channel]
+            for frame in 0..<frameCount {
+                peak = max(peak, abs(samples[frame]))
+            }
+        }
+        meterPeakLock.withLock { currentPeak in
+            currentPeak = max(currentPeak, peak)
         }
     }
 
@@ -306,6 +332,7 @@ final class AudioEngineController: ObservableObject {
     }
 
     private func tearDown(deactivateSession: Bool) {
+        inputNode?.removeTap(onBus: 0)
         engine.stop()
         if let channelEQ {
             engine.detach(channelEQ)
