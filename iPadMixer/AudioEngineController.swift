@@ -400,41 +400,50 @@ final class AudioEngineController: ObservableObject {
                 .setActive(false, options: .notifyOthersOnDeactivation)
         }
 
-        private final class GateAudioUnit: AUAudioUnit, @unchecked Sendable {
-            private let settingsLock = OSAllocatedUnfairLock(initialState: GateDSPSettings())
-            private var inputBusArray: AUAudioUnitBusArray!
-            private var outputBusArray: AUAudioUnitBusArray!
+    }
 
-            init(format: AVAudioFormat) throws {
-                var description = AudioComponentDescription()
-                description.componentType = kAudioUnitType_Effect
-                description.componentSubType = kAudioUnitSubType_DynamicsProcessor
-                description.componentManufacturer = kAudioUnitManufacturer_Apple
-                try super.init(
-                    componentDescription: description,
-                    options: AudioComponentInstantiationOptions()
-                )
+    private func publishState() {
+        connectionState = lifecycle.state
+    }
 
-                let inputBus = try AUAudioUnitBus(format: format)
-                let outputBus = try AUAudioUnitBus(format: format)
-                inputBusArray = AUAudioUnitBusArray(
-                    audioUnit: self,
-                    busType: .input,
-                    busses: [inputBus]
-                )
-                outputBusArray = AUAudioUnitBusArray(
-                    audioUnit: self,
-                    busType: .output,
-                    busses: [outputBus]
-                )
-            }
+    private final class GateAudioUnit: AUAudioUnit, @unchecked Sendable {
+        private let settingsLock: OSAllocatedUnfairLock<GateDSPSettings>
+        private var inputBusArray: AUAudioUnitBusArray!
+        private var outputBusArray: AUAudioUnitBusArray!
 
-            override var inputBusses: AUAudioUnitBusArray { inputBusArray }
-            override var outputBusses: AUAudioUnitBusArray { outputBusArray }
+        init(format: AVAudioFormat) throws {
+            settingsLock = OSAllocatedUnfairLock(
+                initialState: GateDSPSettings(sampleRate: Float(format.sampleRate))
+            )
+            var description = AudioComponentDescription()
+            description.componentType = kAudioUnitType_Effect
+            description.componentSubType = kAudioUnitSubType_DynamicsProcessor
+            description.componentManufacturer = kAudioUnitManufacturer_Apple
+            try super.init(
+                componentDescription: description,
+                options: AudioComponentInstantiationOptions()
+            )
 
-            override var internalRenderBlock: AUInternalRenderBlock {
-                [weak self] actionFlags, timestamp, frameCount, busNumber,
-                outputData, pullInputBlock, _ in
+            let inputBus = try AUAudioUnitBus(format: format)
+            let outputBus = try AUAudioUnitBus(format: format)
+            inputBusArray = AUAudioUnitBusArray(
+                audioUnit: self,
+                busType: .input,
+                busses: [inputBus]
+            )
+            outputBusArray = AUAudioUnitBusArray(
+                audioUnit: self,
+                busType: .output,
+                busses: [outputBus]
+            )
+        }
+
+        override var inputBusses: AUAudioUnitBusArray { inputBusArray }
+        override var outputBusses: AUAudioUnitBusArray { outputBusArray }
+
+        override var internalRenderBlock: AUInternalRenderBlock {
+            { [weak self] actionFlags, timestamp, frameCount, busNumber,
+              outputData, pullInputBlock, _ in
                 guard let self else { return noErr }
                 let status = pullInputBlock(
                     actionFlags,
@@ -447,88 +456,88 @@ final class AudioEngineController: ObservableObject {
                 process(outputData, frameCount: frameCount)
                 return noErr
             }
+        }
 
-            func update(settings: ChannelGate) {
-                settingsLock.withLock { state in
-                    state.update(settings)
-                }
-            }
-
-            private func process(_ bufferList: UnsafeMutablePointer<AudioBufferList>,
-                                 frameCount: AUAudioFrameCount) {
-                let buffers = UnsafeMutableAudioBufferListPointer(bufferList)
-                let channelCount = min(buffers.count, 2)
-                guard channelCount > 0,
-                      let firstData = buffers[0].mData else { return }
-                let firstChannel = firstData.assumingMemoryBound(to: Float.self)
-                let secondChannel = channelCount > 1
-                    ? buffers[1].mData?.assumingMemoryBound(to: Float.self)
-                    : nil
-
-                settingsLock.withLock { settings in
-                    guard settings.enabled else { return }
-                    for frame in 0..<Int(frameCount) {
-                        var level = abs(firstChannel[frame])
-                        if let secondChannel {
-                            level = max(level, abs(secondChannel[frame]))
-                        }
-                        let gain = settings.updateGain(level: level)
-                        firstChannel[frame] *= gain
-                        secondChannel?[frame] *= gain
-                    }
-                }
+        func update(settings: ChannelGate) {
+            settingsLock.withLock { state in
+                state.update(settings)
             }
         }
 
-        private struct GateDSPSettings {
-            var enabled = false
-            var threshold = Float(-40)
-            var attackCoefficient = Float(0)
-            var releaseCoefficient = Float(0)
-            var holdFrames = 0
-            var rangeGain = Float(0)
-            var gain = Float(1)
-            var holdRemaining = 0
-            var sampleRate = Float(48_000)
+        private func process(_ bufferList: UnsafeMutablePointer<AudioBufferList>,
+                             frameCount: AUAudioFrameCount) {
+            let buffers = UnsafeMutableAudioBufferListPointer(bufferList)
+            let channelCount = min(buffers.count, 2)
+            guard channelCount > 0,
+                  let firstData = buffers[0].mData else { return }
+            let firstChannel = firstData.assumingMemoryBound(to: Float.self)
+            let secondChannel = channelCount > 1
+                ? buffers[1].mData?.assumingMemoryBound(to: Float.self)
+                : nil
 
-            mutating func update(_ gate: ChannelGate) {
-                enabled = gate.enabled
-                threshold = Float(gate.thresholdDb)
-                attackCoefficient = coefficient(milliseconds: gate.attackMilliseconds)
-                releaseCoefficient = coefficient(milliseconds: gate.releaseMilliseconds)
-                holdFrames = Int(gate.holdMilliseconds * Double(sampleRate) / 1_000)
-                rangeGain = pow(10, Float(gate.rangeDb) / 20)
-            }
-
-            mutating func updateGain(level: Float) -> Float {
-                let threshold = pow(10, threshold / 20)
-                let targetGain: Float
-                if level >= threshold {
-                    targetGain = 1
-                    holdRemaining = holdFrames
-                } else if holdRemaining > 0 {
-                    holdRemaining -= 1
-                    targetGain = 1
-                } else {
-                    targetGain = rangeGain
+            settingsLock.withLock { settings in
+                guard settings.enabled else { return }
+                for frame in 0..<Int(frameCount) {
+                    var level = abs(firstChannel[frame])
+                    if let secondChannel {
+                        level = max(level, abs(secondChannel[frame]))
+                    }
+                    let gain = settings.updateGain(level: level)
+                    firstChannel[frame] *= gain
+                    secondChannel?[frame] *= gain
                 }
-
-                let coefficient = targetGain > gain
-                    ? attackCoefficient
-                    : releaseCoefficient
-                gain += (targetGain - gain) * coefficient
-                return gain
-            }
-
-            private func coefficient(milliseconds: Double) -> Float {
-                let seconds = max(0.0001, milliseconds / 1_000)
-                return 1 - exp(-1 / (Float(seconds) * sampleRate))
             }
         }
     }
 
-    private func publishState() {
-        connectionState = lifecycle.state
+    private struct GateDSPSettings {
+        var enabled = false
+        var threshold = Float(-40)
+        var attackCoefficient = Float(0)
+        var releaseCoefficient = Float(0)
+        var holdFrames = 0
+        var rangeGain = Float(0)
+        var gain = Float(1)
+        var holdRemaining = 0
+        var sampleRate = Float(48_000)
+
+        init(sampleRate: Float = 48_000) {
+            self.sampleRate = sampleRate
+        }
+
+        mutating func update(_ gate: ChannelGate) {
+            enabled = gate.enabled
+            threshold = Float(gate.thresholdDb)
+            attackCoefficient = coefficient(milliseconds: gate.attackMilliseconds)
+            releaseCoefficient = coefficient(milliseconds: gate.releaseMilliseconds)
+            holdFrames = Int(gate.holdMilliseconds * Double(sampleRate) / 1_000)
+            rangeGain = pow(10, Float(gate.rangeDb) / 20)
+        }
+
+        mutating func updateGain(level: Float) -> Float {
+            let threshold = pow(10, threshold / 20)
+            let targetGain: Float
+            if level >= threshold {
+                targetGain = 1
+                holdRemaining = holdFrames
+            } else if holdRemaining > 0 {
+                holdRemaining -= 1
+                targetGain = 1
+            } else {
+                targetGain = rangeGain
+            }
+
+            let coefficient = targetGain > gain
+                ? attackCoefficient
+                : releaseCoefficient
+            gain += (targetGain - gain) * coefficient
+            return gain
+        }
+
+        private func coefficient(milliseconds: Double) -> Float {
+            let seconds = max(0.0001, milliseconds / 1_000)
+            return 1 - exp(-1 / (Float(seconds) * sampleRate))
+        }
     }
 
     static let supportedBufferFrames = [32, 64, 128, 256, 512, 1024]
