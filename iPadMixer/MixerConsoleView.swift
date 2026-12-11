@@ -137,6 +137,9 @@ private struct HeaderView: View {
                    ? String(format: "%.1fms", vm.audioEngine.ioLatencyMilliseconds) : "—")
             Metric(title: "IN", value: vm.audioEngine.inputChannelCount > 0
                    ? "\(vm.audioEngine.inputChannelCount)" : "—")
+            Text("VU EST.")
+                .font(.system(size: 7, weight: .black, design: .monospaced))
+                .foregroundStyle(MX.accent)
 
             Spacer()
 
