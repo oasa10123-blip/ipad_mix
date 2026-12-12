@@ -328,6 +328,8 @@ struct MixerStateTests {
     @MainActor
     func inputRouting() {
         let mixer = MixerState(channelCount: 2)
+        #expect(mixer.channels[0].input == .interfaceInput(0))
+        #expect(mixer.channels[1].input == .interfaceInput(1))
         mixer.setInput(channelId: mixer.channels[0].id, input: .interfaceInput(1))
         #expect(mixer.channels[0].input == .interfaceInput(1))
         #expect(mixer.channels[1].input == .interfaceInput(1))

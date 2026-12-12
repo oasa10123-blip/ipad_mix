@@ -33,6 +33,7 @@ final class AudioEngineController: ObservableObject {
     private var heartbeatTicks = 0
     private var latestChannels: [MixerChannel] = []
     private var activeChannelCount = 2
+    private var inputRoutes = Array(repeating: Int?.none, count: 2)
     private var masterGain = 1.0
     private var masterMuted = false
 
@@ -193,6 +194,7 @@ final class AudioEngineController: ObservableObject {
         channelGates.removeAll(keepingCapacity: true)
         faderMixers.removeAll(keepingCapacity: true)
         channelMixers.removeAll(keepingCapacity: true)
+        inputRoutes = Array(repeating: nil, count: activeChannelCount)
         for _ in 0..<activeChannelCount {
             let inputGainMixer = AVAudioMixerNode()
             let eq = AVAudioUnitEQ(numberOfBands: 4)
@@ -210,7 +212,6 @@ final class AudioEngineController: ObservableObject {
             engine.attach(eq)
             engine.attach(gate)
             engine.attach(faderMixer)
-            engine.connect(input, to: inputGainMixer, format: inputFormat)
             engine.connect(inputGainMixer, to: eq, format: inputFormat)
             engine.connect(eq, to: gate, format: inputFormat)
             engine.connect(gate, to: faderMixer, format: inputFormat)
@@ -240,6 +241,16 @@ final class AudioEngineController: ObservableObject {
                 continue
             }
             let channel = channels[lane]
+            let inputIndex: Int?
+            if case .interfaceInput(let index) = channel.input,
+               index >= 0,
+               index < inputChannelCount {
+                inputIndex = index
+            } else {
+                inputIndex = nil
+            }
+            routeInput(lane: lane, inputIndex: inputIndex)
+
             let audible = !channel.mute && (!soloActive || channel.solo)
             inputGainMixers[lane].outputVolume = Float(
                 AudioGain.linear(fromDecibels: channel.inputGainDb)
@@ -260,6 +271,34 @@ final class AudioEngineController: ObservableObject {
             applyGate(channel.gate, to: channelGates[lane])
         }
 
+    }
+
+    private func routeInput(lane: Int, inputIndex: Int?) {
+        guard lane < inputGainMixers.count,
+              inputRoutes[lane] != inputIndex else { return }
+        inputRoutes[lane] = inputIndex
+        let mixer = inputGainMixers[lane]
+        engine.disconnectNodeInput(mixer)
+
+        guard let inputIndex,
+              inputIndex < inputChannelCount,
+              let input = inputNode,
+              let monoFormat = AVAudioFormat(
+                commonFormat: .pcmFormatFloat32,
+                sampleRate: input.outputFormat(forBus: 0).sampleRate,
+                channels: 1,
+                interleaved: false
+              ) else {
+            mixer.outputVolume = 0
+            return
+        }
+        engine.connect(
+            input,
+            to: mixer,
+            fromBus: inputIndex,
+            toBus: 0,
+            format: monoFormat
+        )
     }
 
     private func makeGate() -> AVAudioUnitEffect {
