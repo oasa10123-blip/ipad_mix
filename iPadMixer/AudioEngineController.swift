@@ -186,7 +186,7 @@ final class AudioEngineController: ObservableObject {
 
         inputNode = input
         inputChannelCount = min(Int(inputFormat.channelCount), 32)
-        activeChannelCount = min(max(inputChannelCount, 1), 2)
+        activeChannelCount = inputChannelCount >= 2 ? 1 : 1
         updateChannelBank()
 
         channelEQs.removeAll(keepingCapacity: true)
@@ -194,7 +194,7 @@ final class AudioEngineController: ObservableObject {
         channelGates.removeAll(keepingCapacity: true)
         faderMixers.removeAll(keepingCapacity: true)
         channelMixers.removeAll(keepingCapacity: true)
-        inputRoutes = Array(repeating: nil, count: activeChannelCount)
+        inputRoutes = Array(repeating: 0, count: activeChannelCount)
         for _ in 0..<activeChannelCount {
             let inputGainMixer = AVAudioMixerNode()
             let eq = AVAudioUnitEQ(numberOfBands: 4)
@@ -241,15 +241,7 @@ final class AudioEngineController: ObservableObject {
                 continue
             }
             let channel = channels[lane]
-            let inputIndex: Int?
-            if case .interfaceInput(let index) = channel.input,
-               index >= 0,
-               index < inputChannelCount {
-                inputIndex = index
-            } else {
-                inputIndex = nil
-            }
-            routeInput(lane: lane, inputIndex: inputIndex)
+            routeInput(lane: lane, inputIndex: 0)
 
             let audible = !channel.mute && (!soloActive || channel.solo)
             inputGainMixers[lane].outputVolume = Float(
@@ -284,16 +276,8 @@ final class AudioEngineController: ObservableObject {
         let mixer = inputGainMixers[lane]
         engine.disconnectNodeInput(mixer)
 
-        guard let inputIndex,
-              inputIndex < inputChannelCount,
-              let input = inputNode,
-              input.outputFormat(forBus: inputIndex).channelCount > 0,
-              let monoFormat = AVAudioFormat(
-                commonFormat: .pcmFormatFloat32,
-                sampleRate: input.outputFormat(forBus: inputIndex).sampleRate,
-                channels: 1,
-                interleaved: false
-              ) else {
+        guard let input = inputNode,
+              input.outputFormat(forBus: 0).channelCount > 0 else {
             mixer.outputVolume = 0
             if wasRunning {
                 try? engine.start()
@@ -304,9 +288,9 @@ final class AudioEngineController: ObservableObject {
         engine.connect(
             input,
             to: mixer,
-            fromBus: inputIndex,
+            fromBus: 0,
             toBus: 0,
-            format: monoFormat
+            format: input.outputFormat(forBus: 0)
         )
         if wasRunning {
             try? engine.start()

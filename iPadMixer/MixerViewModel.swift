@@ -11,7 +11,7 @@ struct SceneSnapshot: Equatable {
 
 @MainActor
 final class MixerViewModel: ObservableObject {
-    @Published var mixer        = MixerState(channelCount: 2)
+    @Published var mixer        = MixerState(channelCount: 1)
     @Published var audioEngine  = AudioEngineController()
     @Published var selectedChannelId: UUID?
     @Published var masterGainDb: Double = 0

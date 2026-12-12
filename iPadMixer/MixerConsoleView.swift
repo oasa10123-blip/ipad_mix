@@ -712,7 +712,7 @@ private struct ChannelConsole: View {
                             .font(.system(size: 22, weight: .bold))
                             .foregroundStyle(MX.text)
 
-                        Picker("INPUT ROUTING", selection: Binding(
+                        Picker("INPUT ROUTING (STEREO)", selection: Binding(
                             get: {
                                 if case .interfaceInput(let inputIndex) = channel.input {
                                     return inputIndex
@@ -721,10 +721,7 @@ private struct ChannelConsole: View {
                             },
                             set: { vm.setInput(channelId: channel.id, index: $0) }
                         )) {
-                            Text("None").tag(-1)
-                            ForEach(0..<max(vm.audioEngine.inputChannelCount, 1), id: \.self) {
-                                Text("Input \($0 + 1)").tag($0)
-                            }
+                            Text("Stereo 1–2").tag(0)
                         }
                         .pickerStyle(.segmented)
                         .frame(maxWidth: 560)
