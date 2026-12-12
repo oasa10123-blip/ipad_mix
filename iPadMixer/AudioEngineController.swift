@@ -287,9 +287,10 @@ final class AudioEngineController: ObservableObject {
         guard let inputIndex,
               inputIndex < inputChannelCount,
               let input = inputNode,
+              input.outputFormat(forBus: inputIndex).channelCount > 0,
               let monoFormat = AVAudioFormat(
                 commonFormat: .pcmFormatFloat32,
-                sampleRate: input.outputFormat(forBus: 0).sampleRate,
+                sampleRate: input.outputFormat(forBus: inputIndex).sampleRate,
                 channels: 1,
                 interleaved: false
               ) else {
@@ -297,6 +298,7 @@ final class AudioEngineController: ObservableObject {
             if wasRunning {
                 try? engine.start()
             }
+            CrashReporter.log("input route lane=\(lane) bus=\(inputIndex)")
             return
         }
         engine.connect(
