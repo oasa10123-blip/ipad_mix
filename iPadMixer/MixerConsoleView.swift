@@ -1297,6 +1297,11 @@ private struct SettingsView: View {
                         .font(.system(size: 9, weight: .black))
                         .foregroundStyle(MX.secondary)
                     Spacer()
+                    ShareLink(item: CrashReporter.fileURL) {
+                        Label("Share", systemImage: "square.and.arrow.up")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(MX.accent)
+                    }
                     Button {
                         crashLog = CrashReporter.contents()
                     } label: {
