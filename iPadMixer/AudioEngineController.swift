@@ -276,6 +276,10 @@ final class AudioEngineController: ObservableObject {
     private func routeInput(lane: Int, inputIndex: Int?) {
         guard lane < inputGainMixers.count,
               inputRoutes[lane] != inputIndex else { return }
+        let wasRunning = engine.isRunning
+        if wasRunning {
+            engine.stop()
+        }
         inputRoutes[lane] = inputIndex
         let mixer = inputGainMixers[lane]
         engine.disconnectNodeInput(mixer)
@@ -290,6 +294,9 @@ final class AudioEngineController: ObservableObject {
                 interleaved: false
               ) else {
             mixer.outputVolume = 0
+            if wasRunning {
+                try? engine.start()
+            }
             return
         }
         engine.connect(
@@ -299,6 +306,9 @@ final class AudioEngineController: ObservableObject {
             toBus: 0,
             format: monoFormat
         )
+        if wasRunning {
+            try? engine.start()
+        }
     }
 
     private func makeGate() -> AVAudioUnitEffect {
