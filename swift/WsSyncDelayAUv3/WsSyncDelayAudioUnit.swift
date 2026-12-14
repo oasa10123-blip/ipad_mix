@@ -12,6 +12,9 @@ public final class WsSyncDelayAudioUnit: AUAudioUnit {
         componentFlagsMask: 0
     )
 
+    private static let fullStateBlobKey = "ws_sync_delay_state_v1"
+    private static let fullStateWsURLKey = "ws_sync_delay_endpoint_v1"
+
     private var _inputBusses: AUAudioUnitBusArray!
     private var _outputBusses: AUAudioUnitBusArray!
     private var inputBus: AUAudioUnitBus!
@@ -22,9 +25,15 @@ public final class WsSyncDelayAudioUnit: AUAudioUnit {
 
     private let dspHandle: OpaquePointer
     private let stateLock: UnsafeMutablePointer<os_unfair_lock_s>
-    private var state = DelayParametersState()
+    private var state: DelayParametersState
     private var cachedCParams: WsDelayCParams
-    private var activeWsBpm: Double = 120.0
+    private var activeWsBpm: Double
+
+    private var isSyncingTreeFromState = false
+    private var pendingPersistWorkItem: DispatchWorkItem?
+
+    public private(set) var hostSampleRate: Double = 48000.0
+    public private(set) var hostBufferFrames: Int = 256
 
     public var currentStateSnapshot: DelayParametersState {
         os_unfair_lock_lock(stateLock)
@@ -48,6 +57,15 @@ public final class WsSyncDelayAudioUnit: AUAudioUnit {
         Double(wsdelay_get_detected_midi(dspHandle))
     }
 
+    public override var shouldBypassEffect: Bool {
+        didSet {
+            schedulePersist(immediate: true)
+            DispatchQueue.main.async { [weak self] in
+                self?.onStateDidChange?()
+            }
+        }
+    }
+
     public override init(
         componentDescription: AudioComponentDescription,
         options: AudioComponentInstantiationOptions = []
@@ -58,13 +76,18 @@ public final class WsSyncDelayAudioUnit: AUAudioUnit {
         self.dspHandle = handle
         self.stateLock = UnsafeMutablePointer<os_unfair_lock_s>.allocate(capacity: 1)
         self.stateLock.initialize(to: os_unfair_lock_s())
-        let initState = DelayParametersState()
-        self.state = initState
-        self.cachedCParams = initState.toCParams(effectiveBpm: 120.0)
+
+        let persisted = SharedConfigStore.loadPluginState()
+        self.state = persisted.parameters
+        self.activeWsBpm = max(20.0, min(350.0, persisted.lastWsBpm))
+        let initBpm = persisted.parameters.wsSync ? self.activeWsBpm : persisted.parameters.manualBpm
+        self.cachedCParams = persisted.parameters.toCParams(effectiveBpm: initBpm)
 
         try super.init(componentDescription: componentDescription, options: options)
 
-        let defaultFormat = AVAudioFormat(standardFormatWithSampleRate: 44100.0, channels: 2)!
+        super.shouldBypassEffect = persisted.bypass
+
+        let defaultFormat = AVAudioFormat(standardFormatWithSampleRate: 48000.0, channels: 2)!
         inputBus = try AUAudioUnitBus(format: defaultFormat)
         outputBus = try AUAudioUnitBus(format: defaultFormat)
         inputBus.maximumChannelCount = 2
@@ -74,10 +97,12 @@ public final class WsSyncDelayAudioUnit: AUAudioUnit {
         _outputBusses = AUAudioUnitBusArray(audioUnit: self, busType: .output, busses: [outputBus])
 
         setupParameters()
+        pushStateToParameterTree(persisted.parameters)
         setupWebSocketBridge()
     }
 
     deinit {
+        persistNow()
         wsClient.stop()
         wsdelay_destroy(dspHandle)
         stateLock.deinitialize(count: 1)
@@ -97,17 +122,76 @@ public final class WsSyncDelayAudioUnit: AUAudioUnit {
 
     public override var canProcessInPlace: Bool { false }
     public override var maximumFramesToRender: AUAudioFrameCount {
-        didSet { }
+        didSet {
+            hostBufferFrames = Int(maximumFramesToRender)
+        }
+    }
+
+    // MARK: - AUv3 Host Preset / Project State (AUM, Logic Pro, Cubasis, GarageBand)
+    public override var fullState: [String: Any]? {
+        get {
+            var dict = super.fullState ?? [:]
+            os_unfair_lock_lock(stateLock)
+            let snap = PersistedPluginState(
+                parameters: state,
+                bypass: shouldBypassEffect,
+                lastWsBpm: activeWsBpm,
+                updatedAt: Date().timeIntervalSince1970
+            )
+            os_unfair_lock_unlock(stateLock)
+            if let data = try? JSONEncoder().encode(snap) {
+                dict[Self.fullStateBlobKey] = data
+            }
+            dict[Self.fullStateWsURLKey] = wsClient.endpointURL
+            return dict
+        }
+        set {
+            super.fullState = newValue
+            guard let dict = newValue else { return }
+
+            if let urlStr = dict[Self.fullStateWsURLKey] as? String, !urlStr.isEmpty {
+                wsClient.updateEndpoint(urlStr)
+            }
+
+            if let data = dict[Self.fullStateBlobKey] as? Data,
+               let decoded = try? JSONDecoder().decode(PersistedPluginState.self, from: data) {
+                os_unfair_lock_lock(stateLock)
+                state = decoded.parameters
+                activeWsBpm = max(20.0, min(350.0, decoded.lastWsBpm))
+                let effBpm = state.wsSync ? activeWsBpm : state.manualBpm
+                cachedCParams = state.toCParams(effectiveBpm: effBpm)
+                os_unfair_lock_unlock(stateLock)
+
+                super.shouldBypassEffect = decoded.bypass
+                wsdelay_set_params(dspHandle, cachedCParams)
+                pushStateToParameterTree(decoded.parameters)
+                schedulePersist(immediate: true)
+                DispatchQueue.main.async { [weak self] in
+                    self?.onStateDidChange?()
+                }
+            }
+        }
+    }
+
+    public override var fullStateForDocument: [String: Any]? {
+        get { fullState }
+        set { fullState = newValue }
     }
 
     public override func allocateRenderResources() throws {
         try super.allocateRenderResources()
-        wsdelay_prepare(dspHandle, outputBus.format.sampleRate)
+        hostSampleRate = outputBus.format.sampleRate
+        hostBufferFrames = Int(maximumFramesToRender)
+        wsdelay_prepare(dspHandle, hostSampleRate)
         syncParamsToDSP()
         wsClient.start()
+        DispatchQueue.main.async { [weak self] in
+            self?.onStateDidChange?()
+        }
     }
 
     public override func deallocateRenderResources() {
+        persistNow()
         wsClient.stop()
         wsdelay_reset(dspHandle)
         super.deallocateRenderResources()
@@ -127,7 +211,6 @@ public final class WsSyncDelayAudioUnit: AUAudioUnit {
                 return status
             }
 
-            // Copy parameter snapshot safely without blocking real-time Core Audio thread
             var localCParams = self.cachedCParams
             if os_unfair_lock_trylock(lock) {
                 localCParams = self.cachedCParams
@@ -183,38 +266,23 @@ public final class WsSyncDelayAudioUnit: AUAudioUnit {
         ]
         _parameterTree = AUParameterTree.createTree(withChildren: allParams)
 
-        let defaults = DelayParametersState()
-        pNote.value = Float(defaults.noteDivision.rawValue)
-        pDot.value = Float(defaults.dotMode.rawValue)
-        pFb.value = Float(defaults.feedback)
-        pLpf.value = Float(defaults.lpfHz)
-        pHpf.value = Float(defaults.hpfHz)
-        pStereo.value = Float(defaults.stereoMode.rawValue)
-        pGlide.value = Float(defaults.glideMs)
-        pWsSync.value = defaults.wsSync ? 1 : 0
-        pManualBpm.value = Float(defaults.manualBpm)
-        pInputMute.value = defaults.inputMute ? 1 : 0
-        pCh1Dry.value = Float(defaults.ch1Dry)
-        pCh1Lvl.value = Float(defaults.ch1Level)
-        pCh2Lvl.value = Float(defaults.ch2Level)
-        pCh1Pan.value = Float(defaults.ch1Pan)
-        pCh2Pan.value = Float(defaults.ch2Pan)
-        pCh1Mute.value = defaults.ch1Mute ? 1 : 0
-        pCh2Mute.value = defaults.ch2Mute ? 1 : 0
-        pOutMode.value = Float(defaults.outputMode.rawValue)
-        pHarmOn.value = defaults.ch2HarmonyEnabled ? 1 : 0
-        pHarmKey.value = Float(defaults.ch2HarmonyKey.rawValue)
-        pHarmScale.value = Float(defaults.ch2HarmonyScale.rawValue)
-        pHarmIv.value = Float(defaults.ch2HarmonyInterval.rawValue)
-        pFormant.value = Float(defaults.ch2Formant)
-        pHarmMix.value = Float(defaults.ch2HarmonyMix)
-
         _parameterTree.implementorValueObserver = { [weak self] param, value in
-            self?.applyAUParam(address: param.address, value: value)
+            guard let self, !self.isSyncingTreeFromState else { return }
+            self.applyAUParam(address: param.address, value: value)
         }
 
         _parameterTree.implementorValueProvider = { [weak self] param in
             self?.readAUParam(address: param.address) ?? 0
+        }
+    }
+
+    private func pushStateToParameterTree(_ s: DelayParametersState) {
+        guard let tree = _parameterTree else { return }
+        isSyncingTreeFromState = true
+        defer { isSyncingTreeFromState = false }
+
+        for addr in DelayParamAddress.allCases {
+            tree.parameter(withAddress: addr.rawValue)?.value = readParamValue(addr, from: s)
         }
     }
 
@@ -236,24 +304,75 @@ public final class WsSyncDelayAudioUnit: AUAudioUnit {
                 if let fmt = parsed.ch2Formant { self.state.ch2Formant = fmt }
                 if let mix = parsed.ch2HarmonyMix { self.state.ch2HarmonyMix = mix }
             }
+            let snapshotState = self.state
             let bpm = self.state.wsSync ? self.activeWsBpm : self.state.manualBpm
             self.cachedCParams = self.state.toCParams(effectiveBpm: bpm)
             os_unfair_lock_unlock(self.stateLock)
+
+            self.pushStateToParameterTree(snapshotState)
+            self.schedulePersist(immediate: false)
             DispatchQueue.main.async {
                 self.onStateDidChange?()
             }
         }
     }
 
-    public func updateState(_ mutate: (inout DelayParametersState) -> Void) {
+    public func updateState(_ mutate: (inout DelayParametersState) -> Void, syncTree: Bool = true) {
         os_unfair_lock_lock(stateLock)
         mutate(&state)
+        let updated = state
         let bpm = state.wsSync ? activeWsBpm : state.manualBpm
         cachedCParams = state.toCParams(effectiveBpm: bpm)
         os_unfair_lock_unlock(stateLock)
+
+        if syncTree {
+            pushStateToParameterTree(updated)
+        }
+        schedulePersist(immediate: false)
         DispatchQueue.main.async {
             self.onStateDidChange?()
         }
+    }
+
+    public func resetToDefaults() {
+        let fresh = DelayParametersState()
+        os_unfair_lock_lock(stateLock)
+        state = fresh
+        activeWsBpm = 120.0
+        cachedCParams = fresh.toCParams(effectiveBpm: 120.0)
+        os_unfair_lock_unlock(stateLock)
+
+        super.shouldBypassEffect = false
+        pushStateToParameterTree(fresh)
+        schedulePersist(immediate: true)
+        DispatchQueue.main.async {
+            self.onStateDidChange?()
+        }
+    }
+
+    private func schedulePersist(immediate: Bool) {
+        pendingPersistWorkItem?.cancel()
+        if immediate {
+            persistNow()
+            return
+        }
+        let item = DispatchWorkItem { [weak self] in
+            self?.persistNow()
+        }
+        pendingPersistWorkItem = item
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.15, execute: item)
+    }
+
+    private func persistNow() {
+        os_unfair_lock_lock(stateLock)
+        let snapshot = PersistedPluginState(
+            parameters: state,
+            bypass: shouldBypassEffect,
+            lastWsBpm: activeWsBpm,
+            updatedAt: Date().timeIntervalSince1970
+        )
+        os_unfair_lock_unlock(stateLock)
+        SharedConfigStore.savePluginState(snapshot)
     }
 
     private func syncParamsToDSP() {
@@ -267,7 +386,7 @@ public final class WsSyncDelayAudioUnit: AUAudioUnit {
 
     private func applyAUParam(address: AUParameterAddress, value: AUValue) {
         guard let addr = DelayParamAddress(rawValue: address) else { return }
-        updateState { s in
+        updateState({ s in
             switch addr {
             case .noteDivision: s.noteDivision = NoteDivision(rawValue: Int(value.rounded())) ?? .eighth
             case .dotMode: s.dotMode = DotMode(rawValue: Int(value.rounded())) ?? .normal
@@ -294,12 +413,16 @@ public final class WsSyncDelayAudioUnit: AUAudioUnit {
             case .ch2Formant: s.ch2Formant = Double(value)
             case .ch2HarmonyMix: s.ch2HarmonyMix = Double(value)
             }
-        }
+        }, syncTree: false)
     }
 
     private func readAUParam(address: AUParameterAddress) -> AUValue {
         guard let addr = DelayParamAddress(rawValue: address) else { return 0 }
         let s = currentStateSnapshot
+        return readParamValue(addr, from: s)
+    }
+
+    private func readParamValue(_ addr: DelayParamAddress, from s: DelayParametersState) -> AUValue {
         switch addr {
         case .noteDivision: return AUValue(s.noteDivision.rawValue)
         case .dotMode: return AUValue(s.dotMode.rawValue)

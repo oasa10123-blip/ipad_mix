@@ -9,25 +9,137 @@ public enum HostSourceMode: String, CaseIterable, Identifiable {
     public var id: String { rawValue }
 }
 
+public struct AudioInputDeviceInfo: Identifiable, Equatable, Hashable {
+    public let uid: String
+    public let name: String
+    public let portType: String
+    public let channelCount: Int
+
+    public var id: String { uid }
+}
+
 public final class HostAudioEngine: ObservableObject {
     @Published public private(set) var isRunning = false
     @Published public private(set) var sourceMode: HostSourceMode = .vocalPhrase
-    @Published public private(set) var statusMessage = "Stopped"
+    @Published public private(set) var statusMessage = "Ready"
     @Published public private(set) var audioUnit: WsSyncDelayAudioUnit?
+
+    // Standalone audio configuration (ignored when hosted as AUv3 inside a DAW)
+    @Published public private(set) var availableInputs: [AudioInputDeviceInfo] = []
+    @Published public private(set) var selectedInputUID: String? = nil
+    @Published public private(set) var preferredSampleRate: Double = 48000.0
+    @Published public private(set) var preferredBufferFrames: Int = 256
+
+    // Live hardware negotiated readouts
+    @Published public private(set) var actualSampleRate: Double = 48000.0
+    @Published public private(set) var actualBufferFrames: Int = 256
+    @Published public private(set) var actualLatencyMs: Double = 5.3
+    @Published public private(set) var activeInputName: String = "System Default"
+    @Published public private(set) var activeOutputName: String = "Speaker / Default"
+
+    public static let supportedSampleRates: [Double] = [44100.0, 48000.0, 96000.0]
+    public static let supportedBufferSizes: [Int] = [64, 128, 256, 512, 1024]
 
     private let engine = AVAudioEngine()
     private var avAudioUnit: AVAudioUnit?
     private var synthNode: AVAudioSourceNode?
     private var inputMixerNode: AVAudioMixerNode?
+    private var routeObserver: NSObjectProtocol?
+    private var interruptionObserver: NSObjectProtocol?
 
     public init() {
+        let saved = SharedConfigStore.loadStandaloneAudioSettings()
+        self.sourceMode = HostSourceMode(rawValue: saved.sourceModeRaw) ?? .vocalPhrase
+        self.selectedInputUID = saved.selectedInputUID
+        self.preferredSampleRate = Self.supportedSampleRates.contains(saved.preferredSampleRate) ? saved.preferredSampleRate : 48000.0
+        self.preferredBufferFrames = Self.supportedBufferSizes.contains(saved.preferredBufferFrames) ? saved.preferredBufferFrames : 256
+
         AUAudioUnit.registerSubclass(
             WsSyncDelayAudioUnit.self,
             as: WsSyncDelayAudioUnit.componentDescription,
             name: "StudioDSP: TempoSync VST/AUv3",
             version: 1
         )
+        observeAudioRouteChanges()
+        refreshAudioDevices()
         loadAudioUnit()
+    }
+
+    deinit {
+        if let routeObserver {
+            NotificationCenter.default.removeObserver(routeObserver)
+        }
+        if let interruptionObserver {
+            NotificationCenter.default.removeObserver(interruptionObserver)
+        }
+    }
+
+    private func observeAudioRouteChanges() {
+        routeObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: .main
+        ) { [weak self] _ in
+            self?.refreshAudioDevices()
+        }
+
+        interruptionObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: .main
+        ) { [weak self] note in
+            guard let self,
+                  let info = note.userInfo,
+                  let rawType = info[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  let type = AVAudioSession.InterruptionType(rawValue: rawType) else { return }
+            if type == .began && self.isRunning {
+                self.stop()
+            } else if type == .ended {
+                self.refreshAudioDevices()
+            }
+        }
+    }
+
+    public func refreshAudioDevices() {
+        let session = AVAudioSession.sharedInstance()
+        let inputs = (session.availableInputs ?? []).map { port in
+            AudioInputDeviceInfo(
+                uid: port.uid,
+                name: port.portName,
+                portType: port.portType.rawValue,
+                channelCount: max(1, port.channels?.count ?? 1)
+            )
+        }
+        availableInputs = inputs
+        updateLiveMetrics(from: session)
+    }
+
+    private func updateLiveMetrics(from session: AVAudioSession) {
+        let sr = session.sampleRate > 0 ? session.sampleRate : preferredSampleRate
+        let bufDur = session.ioBufferDuration > 0 ? session.ioBufferDuration : (Double(preferredBufferFrames) / sr)
+        actualSampleRate = sr
+        actualLatencyMs = bufDur * 1000.0
+        actualBufferFrames = max(32, Int((bufDur * sr).rounded()))
+
+        if let curIn = session.currentRoute.inputs.first {
+            activeInputName = curIn.portName
+        } else if let selectedUID = selectedInputUID,
+                  let match = availableInputs.first(where: { $0.uid == selectedUID }) {
+            activeInputName = match.name
+        } else {
+            activeInputName = availableInputs.first?.name ?? "Built-in / Auto"
+        }
+
+        activeOutputName = session.currentRoute.outputs.first?.portName ?? "Default Output"
+    }
+
+    private func persistAudioSettings() {
+        var cfg = StandaloneAudioSettings()
+        cfg.sourceModeRaw = sourceMode.rawValue
+        cfg.selectedInputUID = selectedInputUID
+        cfg.preferredSampleRate = preferredSampleRate
+        cfg.preferredBufferFrames = preferredBufferFrames
+        SharedConfigStore.saveStandaloneAudioSettings(cfg)
     }
 
     private func loadAudioUnit() {
@@ -43,16 +155,54 @@ public final class HostAudioEngine: ObservableObject {
             DispatchQueue.main.async {
                 self.avAudioUnit = unit
                 self.audioUnit = au
-                self.statusMessage = "AUv3 Ready"
+                self.statusMessage = "Engine Ready"
             }
         }
     }
 
     public func setSourceMode(_ mode: HostSourceMode) {
+        guard mode != sourceMode else { return }
         let wasRunning = isRunning
         if wasRunning { stop() }
         sourceMode = mode
+        persistAudioSettings()
         if wasRunning { start() }
+    }
+
+    public func setPreferredInput(uid: String?) {
+        let wasRunning = isRunning
+        if wasRunning { stop() }
+        selectedInputUID = uid
+        persistAudioSettings()
+        if wasRunning {
+            start()
+        } else {
+            refreshAudioDevices()
+        }
+    }
+
+    public func setPreferredSampleRate(_ rate: Double) {
+        let wasRunning = isRunning
+        if wasRunning { stop() }
+        preferredSampleRate = rate
+        persistAudioSettings()
+        if wasRunning {
+            start()
+        } else {
+            updateLiveMetrics(from: AVAudioSession.sharedInstance())
+        }
+    }
+
+    public func setPreferredBufferFrames(_ frames: Int) {
+        let wasRunning = isRunning
+        if wasRunning { stop() }
+        preferredBufferFrames = frames
+        persistAudioSettings()
+        if wasRunning {
+            start()
+        } else {
+            updateLiveMetrics(from: AVAudioSession.sharedInstance())
+        }
     }
 
     public func start() {
@@ -68,8 +218,20 @@ public final class HostAudioEngine: ObservableObject {
                 ? [.defaultToSpeaker, .allowBluetoothA2DP, .mixWithOthers]
                 : [.mixWithOthers]
             try session.setCategory(category, mode: .measurement, options: options)
-            try session.setPreferredIOBufferDuration(0.0058)
+            try session.setPreferredSampleRate(preferredSampleRate)
+            try session.setPreferredIOBufferDuration(Double(preferredBufferFrames) / max(44100.0, preferredSampleRate))
+
+            if sourceMode == .liveInput {
+                if let uid = selectedInputUID,
+                   let chosenPort = (session.availableInputs ?? []).first(where: { $0.uid == uid }) {
+                    try? session.setPreferredInput(chosenPort)
+                } else {
+                    try? session.setPreferredInput(nil)
+                }
+            }
+
             try session.setActive(true)
+
             if sourceMode == .liveInput, session.maximumInputNumberOfChannels >= 2 {
                 try? session.setPreferredInputNumberOfChannels(2)
             }
@@ -77,6 +239,8 @@ public final class HostAudioEngine: ObservableObject {
             statusMessage = "AudioSession error: \(error.localizedDescription)"
             return
         }
+
+        refreshAudioDevices()
 
         engine.stop()
         engine.reset()
@@ -90,7 +254,8 @@ public final class HostAudioEngine: ObservableObject {
         }
 
         let outFormat = engine.outputNode.outputFormat(forBus: 0)
-        let stereoFormat = AVAudioFormat(standardFormatWithSampleRate: outFormat.sampleRate, channels: 2)!
+        let activeSR = outFormat.sampleRate > 0 ? outFormat.sampleRate : session.sampleRate
+        let stereoFormat = AVAudioFormat(standardFormatWithSampleRate: activeSR, channels: 2)!
 
         if !engine.attachedNodes.contains(avAudioUnit) {
             engine.attach(avAudioUnit)
@@ -124,7 +289,6 @@ public final class HostAudioEngine: ObservableObject {
                     let freq = notes[noteIdx]
                     localPhase += freq / sr
                     if localPhase >= 1.0 { localPhase -= 1.0 }
-                    // Warm harmonic vocal-like waveform for auditioning CH1 Delay & CH2 Harmony
                     let sig = Float((sin(2 * .pi * localPhase) * 0.65 + sin(4 * .pi * localPhase) * 0.25 + sin(6 * .pi * localPhase) * 0.1) * env * 0.45)
                     bufL[i] = sig
                     bufR[i] = sig
@@ -140,7 +304,8 @@ public final class HostAudioEngine: ObservableObject {
         do {
             try engine.start()
             isRunning = true
-            statusMessage = sourceMode == .liveInput ? "Live Hardware I/O Running" : "Vocal Phrase Audition Running"
+            updateLiveMetrics(from: session)
+            statusMessage = sourceMode == .liveInput ? "Live I/O Active" : "Audition Loop Active"
         } catch {
             statusMessage = "Engine Start Error: \(error.localizedDescription)"
         }

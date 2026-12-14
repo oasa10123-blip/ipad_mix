@@ -28,6 +28,8 @@ targets:
         INFOPLIST_FILE: WsSyncDelayApp/Info.plist
         CODE_SIGN_ENTITLEMENTS: WsSyncDelayApp/WsSyncDelayApp.entitlements
         SWIFT_OBJC_BRIDGING_HEADER: WsSyncDelayApp/WsSyncDelayApp-Bridging-Header.h
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
         MARKETING_VERSION: "1.0.0"
         CURRENT_PROJECT_VERSION: "1"
         SUPPORTS_MACCATALYST: NO
@@ -35,6 +37,7 @@ targets:
       - target: WsSyncDelayAUv3
         embed: true
       - sdk: AVFoundation.framework
+      - sdk: AVKit.framework
       - sdk: AudioToolbox.framework
 
   WsSyncDelayAUv3:
@@ -49,6 +52,7 @@ targets:
         INFOPLIST_FILE: WsSyncDelayAUv3/Info.plist
         CODE_SIGN_ENTITLEMENTS: WsSyncDelayAUv3/WsSyncDelayAUv3.entitlements
         SWIFT_OBJC_BRIDGING_HEADER: WsSyncDelayAUv3/WsSyncDelayAUv3-Bridging-Header.h
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
         APPLICATION_EXTENSION_API_ONLY: YES
         SKIP_INSTALL: YES
         MARKETING_VERSION: "1.0.0"

@@ -21,7 +21,6 @@ public enum NoteDivision: Int, CaseIterable, Identifiable, Codable {
         case .thirtySecond: return "1/32"
         }
     }
-
     public var beats: Double {
         switch self {
         case .whole: return 4.0
@@ -254,22 +253,105 @@ public struct DelayParametersState: Equatable, Codable {
     }
 }
 
+public struct PersistedPluginState: Codable, Equatable {
+    public var parameters: DelayParametersState = DelayParametersState()
+    public var bypass: Bool = false
+    public var lastWsBpm: Double = 120.0
+    public var updatedAt: TimeInterval = 0
+
+    public init(
+        parameters: DelayParametersState = DelayParametersState(),
+        bypass: Bool = false,
+        lastWsBpm: Double = 120.0,
+        updatedAt: TimeInterval = Date().timeIntervalSince1970
+    ) {
+        self.parameters = parameters
+        self.bypass = bypass
+        self.lastWsBpm = lastWsBpm
+        self.updatedAt = updatedAt
+    }
+}
+
+public struct StandaloneAudioSettings: Codable, Equatable {
+    public var sourceModeRaw: String = "Vocal Phrase Loop"
+    public var selectedInputUID: String? = nil
+    public var preferredSampleRate: Double = 48000.0
+    public var preferredBufferFrames: Int = 256
+
+    public init() {}
+}
+
 public enum SharedConfigStore {
     public static let appGroupID = "group.com.studiodsp.wssyncdelay"
     private static let wsURLKey = "ws_endpoint_url"
+    private static let pluginStateKey = "temposync_plugin_state_v1"
+    private static let standaloneAudioKey = "temposync_standalone_audio_v1"
     public static let defaultWsURL = "ws://192.168.1.100:3000/ws/tempo"
 
-    private static var defaults: UserDefaults {
-        UserDefaults(suiteName: appGroupID) ?? .standard
+    private static var groupDefaults: UserDefaults? {
+        UserDefaults(suiteName: appGroupID)
     }
 
     public static var wsEndpointURL: String {
         get {
-            let stored = defaults.string(forKey: wsURLKey)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            return (stored?.isEmpty == false) ? stored! : defaultWsURL
+            let groupStr = groupDefaults?.string(forKey: wsURLKey)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let groupStr, !groupStr.isEmpty {
+                return groupStr
+            }
+            let stdStr = UserDefaults.standard.string(forKey: wsURLKey)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (stdStr?.isEmpty == false) ? stdStr! : defaultWsURL
         }
         set {
-            defaults.set(newValue.trimmingCharacters(in: .whitespacesAndNewlines), forKey: wsURLKey)
+            let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            UserDefaults.standard.set(trimmed, forKey: wsURLKey)
+            groupDefaults?.set(trimmed, forKey: wsURLKey)
         }
+    }
+
+    public static func savePluginState(_ pluginState: PersistedPluginState) {
+        var stamped = pluginState
+        if stamped.updatedAt <= 0 {
+            stamped.updatedAt = Date().timeIntervalSince1970
+        }
+        guard let data = try? JSONEncoder().encode(stamped) else { return }
+        UserDefaults.standard.set(data, forKey: pluginStateKey)
+        groupDefaults?.set(data, forKey: pluginStateKey)
+    }
+
+    public static func loadPluginState() -> PersistedPluginState {
+        let stdData = UserDefaults.standard.data(forKey: pluginStateKey)
+        let grpData = groupDefaults?.data(forKey: pluginStateKey)
+
+        let stdState = stdData.flatMap { try? JSONDecoder().decode(PersistedPluginState.self, from: $0) }
+        let grpState = grpData.flatMap { try? JSONDecoder().decode(PersistedPluginState.self, from: $0) }
+
+        switch (stdState, grpState) {
+        case let (s?, g?):
+            return (g.updatedAt >= s.updatedAt) ? g : s
+        case let (s?, nil):
+            return s
+        case let (nil, g?):
+            return g
+        case (nil, nil):
+            return PersistedPluginState()
+        }
+    }
+
+    public static func saveStandaloneAudioSettings(_ settings: StandaloneAudioSettings) {
+        guard let data = try? JSONEncoder().encode(settings) else { return }
+        UserDefaults.standard.set(data, forKey: standaloneAudioKey)
+        groupDefaults?.set(data, forKey: standaloneAudioKey)
+    }
+
+    public static func loadStandaloneAudioSettings() -> StandaloneAudioSettings {
+        if let data = UserDefaults.standard.data(forKey: standaloneAudioKey),
+           let decoded = try? JSONDecoder().decode(StandaloneAudioSettings.self, from: data) {
+            return decoded
+        }
+        if let data = groupDefaults?.data(forKey: standaloneAudioKey),
+           let decoded = try? JSONDecoder().decode(StandaloneAudioSettings.self, from: data) {
+            return decoded
+        }
+        return StandaloneAudioSettings()
     }
 }

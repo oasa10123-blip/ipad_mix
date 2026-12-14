@@ -7,6 +7,8 @@
 - **CH2 (Input 2 → Pass-Through + Vocal Harmony & Formant)**: ร้องประสานตามคีย์เพลง (`0=C` .. `11=B`, `Major/Minor`), เลือกขั้นคู่ (`-8ve`, `-5th`, `-3rd`, `+3rd`, `+5th`, `+8ve`), ปรับ `Formant (-12..+12 st)` และ `Harm Mix`
 - **2-Channel Mixer**: โหมด `Split L/R` (`CH1→Left`, `CH2→Right`) และ `Pan Mix` พร้อม `CH1 Mute` / `CH2 Mute`
 - **WebSocket Control (`URLSessionWebSocketTask`)**: รับ BPM, `inputMute`, `mute_ch1`, `mute_ch2`, `key:0..11` / `key:Am`, `interval`, `formant`, `harmony:on/off` ได้โดยตรงทั้งในโหมด Standalone App และใน AUv3 Extension
+- **Persistent Memory + Standalone Audio Setup**: จำค่าพารามิเตอร์ล่าสุดทั้งหมด (รวมถึงคีย์, โหมด, มิกเซอร์, bypass, URL) เปิดแอปขึ้นมาใหม่ใช้ค่าเดิมทันที พร้อมหน้าตั้งค่า **Input/Output Device, Sample Rate (`44.1 / 48 / 96 kHz`) และ Buffer (`64–1024`)** สำหรับโหมด Standalone (เมื่อใช้งานแบบ AUv3 ใน AUM / Logic Pro / Cubasis จะใช้ค่า Sample Rate และ Buffer ของแอป Host โดยอัตโนมัติ + รองรับการบันทึกค่าไว้กับโปรเจ็ค DAW ผ่าน `fullState`)
+
 
 ---
 
